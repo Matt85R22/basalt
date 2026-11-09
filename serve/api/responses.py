@@ -20,7 +20,7 @@ import json
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -67,8 +67,9 @@ def _content(content, param):
             parts.append({"type": "text", "text": part.get("text") or ""})
         elif kind == "refusal":
             parts.append({"type": "text", "text": part.get("refusal") or ""})
-        elif kind in ("input_image", "image_url"):
+        elif kind in IMAGE_PARTS:
             if not part.get("image_url"):
+                print("[server] error: an image part has no image_url", flush=True)
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
             parts.append({"type": "input_image", "image_url": part["image_url"]})
@@ -111,8 +112,10 @@ def _arguments(raw, param) -> dict:
 
 def _tool_output(item, param):
     out = item.get("output")
-    if isinstance(out, dict):                        # some clients send a JSON result as an object
-        return json.dumps(out, ensure_ascii=False)
+    if isinstance(out, dict):
+        if out.get("type") in IMAGE_PARTS:
+            return _content([out], param + ".output")
+        return json.dumps(out, ensure_ascii=False)   # some clients send a JSON result as an object
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
@@ -153,8 +156,7 @@ def input_messages(req: dict) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                turn(content)
             else:
                 open_turn = None
                 thinking.clear()
@@ -330,13 +332,11 @@ def template_kwargs(req: dict) -> dict:
 class Assembler:
     """Builds one response's output items and typed events from Service.run's events."""
 
-    def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
-                 json_mode: bool = False):
-        self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
+    def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool):
+        self.names, self.encrypted = names, encrypted
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
-        self.json_text = []                          # structured output: the answer, held until it is checked
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
@@ -427,10 +427,6 @@ class Assembler:
         elif kind == "content":
             if not ev.text:
                 return out
-            if self.json_mode:                       # sent once it is checked (finish)
-                out += self.close()
-                self.json_text.append(ev.text)
-                return out
             if self.item is None or self.item["type"] != "message":
                 out += self.close()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
@@ -479,20 +475,12 @@ class Assembler:
             item["namespace"] = namespace
         return item
 
-    def finish(self, done: dict, validate=None) -> list[dict]:
-        """Close open items, then response.completed (or .incomplete on length). `validate` checks structured text."""
+    def finish(self, done: dict) -> list[dict]:
+        """Close open items, then response.completed (or .incomplete on length)."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
         out = self.close("incomplete" if length or unfinished else "completed")
-        if self.json_mode:
-            text = validate("".join(self.json_text), done.get("finish"))
-            out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
-                               "content": []})
-            self.item["content"][0]["text"] = text
-            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=text, logprobs=[]))
-            out += self.close()
         n = done.get("completion_tokens", 0)
         prompt = done.get("prompt_tokens", self.prompt_tokens)
         self.response["usage"] = {

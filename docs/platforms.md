@@ -1,66 +1,76 @@
 # Platforms
 
-Basalt runs natively on Linux x64 and Windows x64, on NVIDIA Blackwell (sm_120). Linux is where
-the engine is tested and benchmarked. CI builds both and runs the CPU tests on each. The GPU
-tests and the quality gate run on a machine with a card.
-
-## Requirements
+Linux x64 and Windows x64, NVIDIA Blackwell (sm_120). Linux is where the engine is tested and benchmarked. CI builds both and runs
+the CPU tests on each. The GPU tests and the quality gate need a card.
 
 | | Linux | Windows |
 | --- | --- | --- |
-| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903 or later, x64 |
-| Compiler | C++20 (GCC or Clang) | Visual Studio 2022 (MSVC 19.44) |
-| CUDA | 13 | 13 |
-| Build | CMake 3.24+ | CMake 3.24+ and Ninja |
-| Python | 3.10+ | 3.10+ |
-| GPU | NVIDIA Blackwell (sm_120); optional second GPU as a peer expert tier | NVIDIA Blackwell (sm_120), one GPU |
+| OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 |
+| Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja |
+| CUDA, Python | 13, 3.10+ | 13, 3.10+ |
+
+## Release archives
+
+Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz` and `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
+`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+They hold no CUDA libraries and no Python environment. Needs:
+
+- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
+  publishes no Windows minimum since 13.0, so use a current driver there.
+- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
+
+```sh
+cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+
+On Windows: `py -3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
+model download on: `bin/basalt serve --config basalt_config.json`. Run `basalt-bench` from the top directory (it reads `data/bench`).
+
+## Container image
+
+`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
+with the venv already installed. Building it needs no GPU.
+
+```sh
+docker build -t basalt .
+docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
+```
+
+`/data` holds `basalt_config.json` (v2; `tools/migrations/config_v1_to_v2.py` converts an older file) and takes the server's
+folder per model under `~/.cache/basalt`, where `HOME` points: its engine log and, when the conversation disk tier is on, that
+tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
+(`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
+`basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
+The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
+
+The container path is untested: no `basalt-bench` run and no PPL/KLD quality run has been measured inside the image, so the
+benchmark numbers describe native runs.
 
 ## Platform code
 
-OS-specific code lives in `src/platform/` (declared in `include/basalt/platform/`) and in CMake
-`WIN32` blocks. Engine code outside them names no OS or compiler.
-`tools/check_platform_boundary.sh` enforces this. Every seam has a Linux body and a Windows body
-behind one declaration, and a test in `tests/platform/` that runs on both.
-
-| seam | header | wraps |
-| --- | --- | --- |
-| file I/O | `file.hpp` | UTF-8 paths, open, positional reads, unbuffered descriptors |
-| file views | `mapped_file.hpp` | mapped files, prefetch and release hints, locking |
-| memory | `memory.hpp` | RAM probes, page locking, aligned and huge-page allocation |
-| CPU | `cpu.hpp` | topology, thread affinity |
-| processes | `process.hpp` | spawn, wait, terminate, pipes, signals |
-| system | `system.hpp`, `dynlib.hpp` | process memory, disk queries, the NVML loader |
-| compiler | `compiler.hpp` | CPUID, bit scan, spin hint, fp16 rounding |
-| Win32 | `win.hpp` | the only inclusion of `windows.h` |
-
-Programs that take paths carry a manifest (`src/platform/basalt.exe.manifest`) that makes the
-process code page UTF-8 and lifts the path length limit.
+OS code lives only in `src/platform/` and `include/basalt/platform/`, and CMake `if(WIN32)` blocks. Anywhere else there is no `_WIN32`,
+`_MSC_VER`, `__linux__`, `<windows.h>`, `<sys/mman.h>`, `<unistd.h>` or raw OS call (mmap, madvise, pread, pthread/affinity,
+fork/exec/pipe, dlopen, /proc or /sys reads). `tools/check_platform_boundary.sh` enforces it. Each seam has a Linux and a Windows body,
+the Linux body being the code you would have written anyway, and a test in `tests/platform/` that runs on both. Paths are UTF-8 and go
+through the platform file calls.
 
 ## Windows limitations
 
-- One GPU. The peer and multi-GPU flags stop the engine at start-up.
-- Pinned memory is capped by the driver under WDDM. When the whole arena cannot be registered,
-  the pinned slices are limited to the GPU's shared-memory budget (`RAM/2 - 8 GiB`), and the
-  start-up note says what was capped.
-- Large pages need the "Lock pages in memory" privilege, and locking the resident expert copy
-  needs "Increase a process working set". Grant both under Local Security Policy, User Rights
-  Assignment. Without them the engine falls back to 4 KiB pages and says so at start-up.
-- Shared arena files and cgroup quotas do not exist. The engine refuses the first and reports no
-  container limit.
-- `basalt serve` runs the Python server as a child and exits with its status; Linux replaces
-  the process.
-- A display-attached GPU is subject to the driver's timeout recovery (TDR). Raise `TdrDelay` under
-  `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` if long kernels are reset.
-- Quality has not been measured on Windows. No perplexity or KL-divergence run exists for it;
-  [precision/builds.md](precision/builds.md) has the compiler-parity checks. There are no
-  headline benchmark numbers for Windows.
-
-Windows is supported with the help of the community. Report Windows problems as issues labelled
-`windows`.
+- Pinned memory is capped under WDDM: the pinned slices are limited to `RAM/2 - 8 GiB` when the whole arena cannot be registered.
+- Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
+- No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
+- `basalt serve` runs the Python server as a child.
+- A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
+- A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
+  `vram-reserve-mib` for reproducible output.
+- Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 
 ## Building on Windows
 
-Run from a Developer command prompt (or call `vcvarsall.bat x64` first), so `cl.exe` is on `PATH`:
+From a Developer command prompt (or after `vcvarsall.bat x64`):
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
@@ -68,5 +78,14 @@ cmake --build build -j
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
-If tests fail to create fixtures, point `TEMP` and `TMP` at a directory inside the build tree.
-`cpu_quota_test` and `pool_affinity_test` exercise Linux-only surfaces and are not built.
+If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
+passes it to nvcc's host compiler.
+
+## Numerics across the two builds
+
+The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
+on both, and the pool output matches the serial run bit for bit.
+
+Greedy tokens differ across the builds: with tiers pinned and adaptive swaps off, `struct` matches over 300 tokens, `conv` diverges at
+token 23 and `prose` at token 44. One build matches itself run to run, so the difference is the host compiler's CPU code (78% of expert
+rows). Quality of the Windows build has not been run ([quality](precision/quality.md)).

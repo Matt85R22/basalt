@@ -1,14 +1,17 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
-// that the stream-k fixup of a launch takes from.
+// that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
+
+#include <cuda.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
+#include "basalt/log.hpp"
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
-    std::fprintf(stderr, "mmq: %s: %s\n  in %s at %s:%d\n", msg, stmt, func, file, line);
+    basalt::log::error("basalt", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
     std::abort();
 }
 
@@ -16,6 +19,24 @@ int ggml_cuda_get_device() {
     int id = 0;
     CUDA_CHECK(cudaGetDevice(&id));
     return id;
+}
+
+void ggml_cuda_func_load(const void * symbol) {
+    using Load = CUresult (CUDAAPI *)(CUfunction);
+    static const Load load = [] {
+        void * p = nullptr;
+        cudaDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess) {
+            (void) cudaGetLastError();
+            p = nullptr;
+        }
+        return (Load) p;
+    }();
+    cudaFunction_t f = nullptr;
+    CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
+    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
+        GGML_ABORT("cannot load a kernel (cuFuncLoad)");
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {

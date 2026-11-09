@@ -1,123 +1,94 @@
 # Running the server
 
-The long-form notes behind the settings in [configuration](configuration/index.md): concurrent requests, the KV cache, prompt chunks, memory floors and image input.
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. Several models: [models and the router](configuration/models.md).
+
+## Start-up
+
+The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it. `/health` and `/metrics`
+show the load. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests: `--parallel N`
 
-`--parallel N` (1..8, also `"parallel"` in the config's `server` section) serves N requests at once in the
-engine's batch slots; the default 1 is the single-stream path. Further requests wait in arrival order (a later one
-may go first only to resume a slot that holds its conversation, a few times at most). A slot is freed when its
-request finishes, is cancelled or its client leaves. `/metrics` reports `live.slots` (`total`, `active`,
-`queue_depth`). As in llama.cpp, `--max-context` is shared: each slot holds `--max-context / N` tokens (`--parallel 4
---max-context 262144` gives four slots of 65536; ask for `--max-context 1048576` for four of 262144). The solo
-path, used while one request runs alone, has the same length, so a request that fits a slot never outgrows it, and
-one that does not is refused with a 400 naming that length. `/slots`, `/props` and `/v1/models` report the context
-each slot has. `--slot-full-context` (also `"slot-full-context"` in the config's `server` section) gives every slot
-the whole `--max-context` instead, at N times the KV cache; the startup line says so. The slots' KV cache, and one
-solo session of the same length, come out of the expert cache.
+`--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order. `--max-context` is shared:
+each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
+is refused with a 400 that names the length. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
-With `--max-context` above 32768 the KV cache is elastic (not when the model is split over GPUs with `--layer-split`, a peer
-card is fine, and not with `--kv-resident` or `--vram-elastic`): each session backs its first 32768
-cells at startup (the K/V pools, the indexer's block keys, the RoPE tables and the draft layer's K/V alike), and the
-rest of that VRAM holds the expert cache's last slots until a request needs it. A request backs its prompt plus 16384 cells before the prompt is read (and 16384 more whenever decode runs past that) by taking
-those slots back; their experts become CPU misses read from their RAM copies, which the RAM copy keeps for exactly this.
-The next request that needs less gives the cells back and the cache refills the slots from RAM. A short request so
-decodes with the cache a 32k context would have, whatever `--max-context` is. The startup line `elastic KV: ...` says
-how much of the cache is lent this way, and each move is logged (`elastic KV: N cells backed ...`).
+Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
-While other slots are decoding, a new prompt is read beside them: the prompt path runs on its own thread, the slots'
-decode windows keep running (their kernels take the higher stream priority), and the few steps that touch the draft
-layer or the output run between two windows. A long prompt therefore does not stop the other requests. A prompt that
-arrives while no other slot is decoding is read as in the single-stream path.
+### Prompts beside decoding slots
 
-At startup the server prints one `[server] kv cache:` line per device with all the session state placed there, for
-example `12.5 GiB on cuda2 (solo 262144 tokens + 2 slots x 262144 tokens + draft K/V 0.5 GiB)`. With elastic KV (the
-default for a server whose `--max-context` is above 32768) it reads `0.6 / 4.4 GiB on cuda0 (elastic)`: the memory backed at startup, and what the cache can
-grow to at `--max-context`. Because that memory is
-taken from the expert cache, the engine warns (`basalt warning: the N batch slots' sessions ... take X GiB of CUDA0
-...`) when it leaves the cache short of the expert set, or at under half of what it would hold without the slots, and
-names the remedies: a smaller `--max-context`, no `--slot-full-context`, fewer `--parallel` slots. If a slot's session
-does not fit at all, the engine says which slot (`WARNING: --batch N: slot K's session does not fit`) and starts with
-the slots that did fit; if fewer than two fit, `--batch is off` and the server runs one request at a time.
+A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
+while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
 
-- `server` holds the server's options (`python -m serve.server --help`), named as the flags without the dashes:
-  strings or numbers, `true`/`false` for a switch (`lazy`, ...), a list for the repeatable ones
-  (`allowed-host`, `cors-origin`). `model` and `tokenizer` paths are relative to the file.
-- `engine` holds engine flags (`bin/basalt --help`), the same way: a string or number, `true` for a switch, `false`
-  to leave it off, a list for a flag with several values (`"control-vector-layer-range": [4, 44]`). Any flag the engine accepts works, on the command line as well (`--kv int8`, `--resident-experts`).
-  A name the engine does not accept stops the server at startup, as does one in the wrong section.
-- Precedence: command line > config file > built-in defaults.
-- The API key is command line only (`--api-key`); a config file that sets it is refused.
-- `"relaxed-drafting": 0.3` (or `true` for the default 0.5; `--relaxed-drafting [P]` on the command line) trades
-  exactness for speed under sampling: a draft the model gives probability P or more is kept even when the model's own
-  draw would have been another token. Lower P is faster and further from the model's true sampling distribution; the
-  measured speed and cost per value are in [precision/features.md](precision/features.md#relaxed-drafting). Off by default:
-  without it, speculative decoding returns exactly what plain sampling would. Greedy (temperature 0) requests,
-  `logit_bias`, JSON `response_format`, control tokens and everything inside a tool call stay exact. A request can set
-  its own value with `"relaxed_drafting": P` (or `false` for exact). Single-stream decoding only; `--parallel` slots
-  stay exact.
-- The startup line `[server] engine: ...` lists the settings that came from the file or the command line; without
-  `--config` it says the built-in defaults apply.
+## The console log
 
-## Prompt chunks: `--prefill`
+Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
+While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+Each request ends with one `done` line:
 
-A prompt is read in chunks. `--prefill auto` (the usual setting) takes the largest chunk whose buffers the expert cache
-can lend: the buffers are carved from the cache's last slots for the length of the prompt and the experts in those slots
-are copied back afterwards, so a short prompt lends only what it needs. A bare `auto` reads a prompt in the fewest equal chunks of at most 16384 tokens (32768 for packs whose expert blobs exceed 1.5 MB, such as NVFP4), because
-a chunk's cost per token stops falling past a few thousand tokens; it is still limited to what the lend can fund, which with
-`--resident-experts` is the lent slots whose experts the RAM copy holds plus a fixed amount of file reading (7 GiB), and without
-`--resident-experts` is 8192. `--prefill auto:N` (N = 8192, 16384 or 32768) sets the ceiling yourself; a number sets a
-fixed chunk. A prompt longer than one chunk is split into equal chunks (a short tail chunk costs nearly a whole pass over
-the streamed experts). The startup line `prompt chunk auto: N tokens` says what was
-chosen.
+```
+[server] s1 done  pp=96/89c 0.1s  tg=1720 119.6t/s acc=65% dl=2.9  ttft=0.1s  end=stop  hit=89.7%  pcie=39.3%
+```
+
+- `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
+- `acc`: drafts accepted over drafts offered. `dl`: tokens per window. Both are absent when the request did not draft.
+- `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
+- `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
+
+The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
+taken from the file); `[server] engine log: PATH` names it when the engine fails to start. The folder also holds the conversation
+cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `basalt-vision`
+read the vision projector inside it.
+
+## The stats page
+
+The server's address serves a page, updated every second from `/metrics`, `/slots` and `/api/logs`: GPU load, power, VRAM and temperature,
+RAM and disk, decode and prefill rates with 60 s charts, slots, the newest requests, and the console lines.
+
+## Conversations on disk: `--conversation-cache-disk-mib`
+
+Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
+RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
+they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
+write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+
+## Sleep: `--idle-sleep`
+
+After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
+RAM copy of the experts stay. The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
+free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
-- `--vram-reserve-mib` below 256 is refused at startup: with less VRAM free once everything is loaded, a later
-  allocation can make the driver page GPU memory and requests stall.
-- When some experts are read from the SSD (they fit in neither the GPUs nor the RAM copy), the RAM copy leaves a
-  floor free for the OS file cache: the RAM margin (2 GiB or 5% of the RAM, the larger) plus the larger of 3.5 GiB plus two layers'
-  experts (what one prompt chunk reads from the file) and 4 GiB. The startup line `RAM floor ...` gives the figures.
-  When every expert has a place, only the margin is kept, as before.
-- A server's RAM copy also leaves room for what serving takes after startup: the conversation checkpoints (each the
-  model's whole running state, `--prompt-cache` of them per slot plus one), `--conversation-cache-mib`, one image's
-  buffers and a request's own buffers. The startup line `RAM ... free, guard ...` gives the figures.
-- An explicit `--resident-budget-gib` that would leave less than that floor free is refused at startup; the error
-  states the RAM free and the largest safe value ('max').
-- While serving, a request that finds MemAvailable below the margin plus 3.5 GiB (the margin alone when no expert is
-  read from the SSD) stops with an error (`RAM low (... free < ... guard): request stopped`, also returned to the
-  client); the server keeps running and takes the next request.
+- `--vram-reserve-mib` below 256 is refused on Windows and WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
+- `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
+  first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
+  the driver's tracking of the pages they pin (`RAM floor ...` in the start log). When some experts stay in the file, the
+  tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
+  those experts, at least 4 GiB. Programs left idle beside a small reserve may be swapped out.
+- While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
+  for RAM to return. A running request stops with an error only when RAM is critical (under 1 GiB free, or below the reserve under
+  memory pressure). `--ram-reserve-mib 0` turns the guard off.
+- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
+  repeats it and the stats page turns its Experts block amber.
+- The disk tier keeps its floor a GiB above the reserve.
+- `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 
 ## Vision: `--vision`
 
-Image input is one server option, `--vision off | on | peer | dynamic | cpu` (config: `"vision": "peer"` in the
-`server` section). It is `off` by default. The encoder is Basalt's own and shares its kernels in every mode, so all
-five give bitwise identical embeddings.
+`--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in `server`). The encoder is Basalt's own, and all modes give bitwise
+identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
+differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
+last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
 
-| mode | where the encoder runs | VRAM cost | fresh-image latency (IQ3_S, 400 W, earlier build) |
+| Mode | Encoder runs | VRAM cost | Fresh-image TTFT (IQ3_S, 400 W): 1k / 3k / 4k image tokens |
 | --- | --- | --- | --- |
-| `off` | no image input | none | |
-| `on` | sidecar `bin/basalt-vision` on the main GPU, always loaded | about 2.2 GiB of the main card's expert cache | TTFT 0.77 s at 1k image tokens, 1.4 s at 3k, 1.8 s at 4k |
-| `peer` | the same sidecar on the second `--gpu` card | part of the peer card's cache, none on the main card | 0.86 s, 2.1 s, 2.9 s |
-| `dynamic` | inside the engine, on the main GPU | none at rest (0.85 GiB of pinned RAM) | 0.77 s, 1.45 s, 1.8 s |
-| `cpu` | sidecar on the CPU | none | about 6 s at 1k, 40 s at 3k, 70 s at 4k |
+| `off` | none | none | |
+| GPU number | sidecar `bin/basalt-vision` on that card | about 2.2 GiB of its expert cache | 0.77 s / 1.4 s / 1.8 s |
+| `dynamic` | inside the engine, on the main GPU | none at rest (0.85 GiB pinned RAM) | 0.77 s / 1.45 s / 1.8 s |
+| `cpu` | sidecar on the CPU | none | about 6 s / 40 s / 70 s |
 
-`dynamic` borrows expert-cache slots per image (the prompt path's lend), uploads the weights from the
-pinned copy (about 30 ms), encodes on a side stream, and refills the same slots from RAM (about 70 ms), so the cache is
-identical afterwards. Other `--parallel` slots pause for the encode. An image already seen is served from the
-encoder cache in tens of milliseconds in every mode. `peer` on a single GPU warns and loads the encoder on that GPU;
-with two cards, `on` says so at startup and names `peer` as the way to put it on the second card.
-
-```json
-{ "server": { "gpu": "0,1", "vision": "peer" } }
-```
-
-`on` and `peer` use the sidecar, which the main build also produces (`tools/vision` also builds on its own); the
-server looks for it next to `bin/basalt`. `dynamic` needs no sidecar.
-
-The image encoder is Basalt's own, written for this model's vision tower (no llama.cpp or ggml): bf16 tensor-core
-products and flash attention with fp32 accumulation on the GPU, AVX-512/AVX2 on the CPU. It replaces llama.cpp's
-mtmd encoder as a drop-in, is faster than it at every image size, and stays closer to an fp32 reference: mtmd's fp16
-attention drifts on large images, ours does not.
+`dynamic` borrows the cache's last slots per image and refills them afterwards (about 70 ms), so the cache is identical after. Which
+images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.

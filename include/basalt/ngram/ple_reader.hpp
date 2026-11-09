@@ -1,15 +1,17 @@
 // include/basalt/ngram/ple_reader.hpp - the n-gram table read straight from the SSD.
 //
-// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in RAM: every row comes from an
-// unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16 different pages, and all 16 depend
+// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in the
+// process's memory: every row comes from a 4 KiB read (platform::DirectFile, opened as a file mapped elsewhere, since
+// the table is a section of the model file). A token needs 16 rows on 16 different pages, and all 16 depend
 // on the token itself, so the only time to hide them is the embedding plus layer 0. Hence the split API:
 //
 //     Ticket t = reader.issue(rows, n, out_raw);    // as soon as the token id is known
 //     ...                                           // embedding, layer 0
 //     reader.collect(t);                            // before layer 1 reads the rows
 //
-// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, sorted by offset and
-// kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk computes.
+// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
+// in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
+// computes.
 //
 // THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
 // clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
@@ -55,11 +57,10 @@ public:
 
     /// `table_offset` is the byte offset of row 0 in the file and `n_rows` the row count; both come from a
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
-    /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
-    /// calls. false: the caller's thread does it (A/B arm).
+    /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
@@ -71,13 +72,17 @@ public:
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
 
-    /// Keep the SSD awake while the table is in use (io_thread mode only; call after `open`): when no read has
-    /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`.
-    /// Some SSDs drop into a power state after ~250 ms without a command and stall the next reads 50-150 ms
-    ///, which in
+    /// Keep the SSD awake while the table is in use (call after `open`): when no read has
+    /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`
+    /// (after this call when there has been none).
+    /// Some SSDs drop into a low-power state after a short idle time and stall the next reads, which in
     /// decode happens after a few rounds whose rows all came from the row cache. 0 turns it off (the reader's
     /// default; generate turns it on, see SSD_KEEPALIVE). A keep-alive read that fails turns it off.
     void set_keepalive(double period_ms, double window_s);
+
+    /// Starts the keep-alive window again from now (no effect when it is off), so a long load that outlasted
+    /// the window from `set_keepalive` still finds the SSD awake at the first request.
+    void rearm_keepalive();
 
     /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.

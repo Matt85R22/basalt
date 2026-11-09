@@ -3,13 +3,20 @@
     "model": "models/Qwen3.8-FN-GSQ-RCO-Q2_0.basalt",
     "gpu": "0",
     "host": "0.0.0.0",
+<<<<<<< HEAD
     "port": 12341
+=======
+    "port": 8095
+>>>>>>> main
   },
   "engine": {
     "expert-cache": "auto",
     "prefill": "auto",
     "spec": 7,
+<<<<<<< HEAD
     "spec-min-p": 0.5,
+=======
+>>>>>>> main
     "max-context": 262144,
     "kv": "int8",
     "resident-experts": true,

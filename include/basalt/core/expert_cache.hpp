@@ -2,7 +2,7 @@
 //
 // **WHY THIS EXISTS.**  The CPU expert pool is the engine's largest single cost: every token reads hundreds of MB of
 // expert bytes, and the work is exposed because the residual chain is strictly serial.  The only way past it is to
-// stop reading those bytes: put some of the 48 x 512 experts in VRAM and let the GPU compute them, so the CPU reads
+// stop reading those bytes: put some of the experts in VRAM and let the GPU compute them, so the CPU reads
 // only the misses.
 //
 // **THE DESIGN IS SIZED AGAINST MEASUREMENTS.**  The expert hit rate is a held-out figure, the VRAM is what is free on a live run rather than at startup, and only a small share of
@@ -110,6 +110,8 @@ public:
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
     bool shrink(int64_t keep_bytes, std::string& err);
+    /// `slots()` after `shrink(keep_bytes)`, without shrinking.
+    int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.

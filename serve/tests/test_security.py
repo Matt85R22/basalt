@@ -100,7 +100,7 @@ class OverHttp(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
-                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                           ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.httpd = None
 
     def start(self, **attrs):
@@ -132,7 +132,7 @@ class OverHttp(unittest.TestCase):
             c.close()
 
     def chat_body(self):
-        return {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+        return {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
 
     # --- Host
     def test_rebinding_name_is_refused_everywhere(self):
@@ -305,7 +305,7 @@ class ApiKeyForms(unittest.TestCase):
 
     def test_a_utf8_key_over_http(self):
         tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         svc.api_key = "ключ"
         httpd = serve(svc, port=0)
         port = httpd.server_address[1]

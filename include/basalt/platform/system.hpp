@@ -15,22 +15,36 @@ namespace basalt::platform {
 /// This process's id.
 int64_t process_id();
 
-/// The Python the server runs under: the virtual environment in `src_dir` when it has one, else the interpreter name
+/// The kind of system the program runs on, for a benchmark row: "Linux", "Windows", or "WSL2" for Linux inside the
+/// Windows subsystem.
+std::string host_os_name();
+
+/// The Python the server runs under: the virtual environment in `root` (`install_root()`) when it has one, else the interpreter name
 /// the platform puts on PATH.
-std::string python_interpreter(const std::string& src_dir);
+std::string python_interpreter(const std::string& root);
 
 /// Asks that this process be the one ended first if the machine runs out of memory. No effect where the OS has no
 /// such knob.
 void prefer_oom_victim();
 
-/// Whether a process is given direct GPU-to-GPU access between its devices, which a second GPU holding an expert tier
-/// needs. False where the platform withholds it.
-bool gpu_peer_access();
+/// Asks that this process keep running at full speed while its window is in the background or minimized. Windows
+/// otherwise lowers such a process's quality of service, which on a hybrid CPU keeps its threads on the efficiency
+/// cores, where the CPU expert pool's workers wait on each other. False when the OS refused; true where the OS has no
+/// such knob.
+bool keep_full_speed();
+
+/// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
+/// the end succeeds and the work using it stalls, instead of failing the allocation.
+bool gpu_memory_pages();
 
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
 void set_stdio_binary();
+
+/// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a
+/// pipe or a file.
+bool stderr_is_terminal();
 
 /// Where the OS keeps its memory accounting as text files, for the readers that parse them: the system's
 /// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS

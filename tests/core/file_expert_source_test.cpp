@@ -1,12 +1,18 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -32,9 +38,9 @@ void require(bool ok, const std::string& message) {
 struct TempDirectory {
     fs::path path;
 
-    TempDirectory() {
+    explicit TempDirectory(const fs::path& base = fs::temp_directory_path()) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / ("basalt-file-source-test-" + std::to_string(stamp));
+        path = base / ("basalt-file-source-test-" + std::to_string(stamp));
         fs::create_directories(path);
     }
 
@@ -106,9 +112,11 @@ void test_native_variable_layout() {
     layout_text << "1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << layer0_bytes << ' '
                 << second_fmt.bytes << '\n';
     create_experts(dir.path, total, {{0, 'a'}, {(uint64_t) first_fmt.bytes, 'b'},
-                                  {layer0_bytes, 'c'}, {layer0_bytes + (uint64_t) second_fmt.bytes, 'd'}});
+                                  {2 * (uint64_t) first_fmt.bytes, 'e'}, {layer0_bytes, 'c'},
+                                  {layer0_bytes + (uint64_t) second_fmt.bytes, 'd'},
+                                  {layer0_bytes + 2 * (uint64_t) second_fmt.bytes, 'f'}, {total - 1, 'z'}});
 
-    const bool layout_ok = expert_layout_load_text(layout_text.str(), layers, experts, err);
+    const bool layout_ok = expert_layout_load_text(layout_text.str(), layers, experts, err, 2560, 640);
     require(layout_ok, "could not load synthetic native layout: " + err);
     FileExpertSource source;
     bool opened = source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err);
@@ -129,6 +137,34 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    constexpr int count = 8;
+    const std::pair<int32_t, int32_t> pairs[count] = {
+        {1, 2}, {0, 1}, {1, 0}, {0, 0}, {1, 1}, {0, 2}, {0, 1}, {1, 2},
+    };
+    require(!source.read_blobs(pairs, count, [](int64_t, int, const uint8_t*, std::string& error) {
+        error = "consumer failure";
+        return false;
+    }, err) && err == "consumer failure", "bulk read lost the consumer error");
+    std::atomic<int> seen[count]{};
+    err.clear();
+    const bool bulk_ok = source.read_blobs(pairs, count, [&](int64_t i, int worker, const uint8_t* data,
+                                                           std::string& error) {
+        if (i < 0 || i >= count || worker < 0 || worker >= ExpertSource::kBlobReaders) {
+            error = "bulk read returned an invalid request or worker";
+            return false;
+        }
+        const auto [layer, expert] = pairs[i];
+        const uint64_t bytes = layer == 0 ? first_fmt.bytes : second_fmt.bytes;
+        const uint8_t* expected = first + (layer == 0 ? 0 : layer0_bytes) + expert * bytes;
+        if (seen[i].fetch_add(1) != 0 || std::memcmp(data, expected, (size_t) bytes) != 0) {
+            error = "bulk read duplicated a request or returned another expert";
+            return false;
+        }
+        return true;
+    }, err);
+    require(bulk_ok, "bulk read failed after a consumer rejection: " + err);
+    for (const auto& visits : seen) require(visits.load() == 1, "bulk read omitted a request");
+
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -137,6 +173,75 @@ void test_native_variable_layout() {
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
     source.close();
+}
+
+// Unbuffered bulk reads of blobs whose sizes and offsets are not multiples of the read alignment, with staging
+// buffers small enough to be carved from a shared pinned block that an odd-sized pinned allocation already uses.
+void test_direct_read_unaligned_geometry() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2560;
+    constexpr int64_t feed_forward = 640;
+    constexpr uint64_t section = 2ull << 20;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        (void) cudaGetLastError();
+        std::cout << "file_expert_source_test: no CUDA device, unaligned direct reads not run\n";
+        return;
+    }
+    // the working directory, since a temporary file system may refuse unbuffered reads
+    TempDirectory dir(fs::current_path());
+    NativeFmt first_fmt, second_fmt;
+    std::string err;
+    require(native_fmt(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, embedding, feed_forward, first_fmt, err), err);
+    require(native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, embedding, feed_forward, second_fmt, err), err);
+    constexpr uint64_t align = basalt::platform::DirectFile::alignment();
+    require(first_fmt.bytes % align != 0 && second_fmt.bytes % align != 0,
+            "the synthetic blobs do not exercise unaligned sizes");
+    const uint64_t layer0_bytes = (uint64_t) first_fmt.bytes * experts;
+    const uint64_t total = layer0_bytes + (uint64_t) second_fmt.bytes * experts;
+    std::vector<uint8_t> bytes((size_t) (section + total));
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (uint8_t) ((i * 2654435761u) >> 13);
+    const fs::path file = dir.path / "experts.bin";
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+        require((bool) out, "could not write the synthetic experts file");
+    }
+    std::ostringstream layout_text;
+    layout_text << "0 " << GGML_TYPE_IQ2_XXS << ' ' << GGML_TYPE_IQ4_NL << " 0 " << first_fmt.bytes << '\n';
+    layout_text << "1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << layer0_bytes << ' '
+                << second_fmt.bytes << '\n';
+    require(expert_layout_load_text(layout_text.str(), layers, experts, err, 2560, 640), err);
+    {
+        basalt::platform::DirectFile probe;
+        std::string probe_err;
+        if (!probe.open(file.string(), probe_err, 1))
+            std::cout << "file_expert_source_test: no unbuffered reads here, the mapped path is checked\n";
+    }
+    void* odd = nullptr;
+    require(cudaHostAlloc(&odd, 1000, cudaHostAllocPortable) == cudaSuccess, "cannot allocate pinned memory");
+    FileExpertSource source;
+    require(source.open(FileRange(file.string(), section, total), layers, experts, err), err);
+    const std::pair<int32_t, int32_t> pairs[] = {{1, 2}, {0, 1}, {1, 0}, {0, 0}, {1, 1}, {0, 2}};
+    constexpr int64_t count = (int64_t) (sizeof pairs / sizeof pairs[0]);
+    std::atomic<int> seen[count]{};
+    const bool ok = source.read_blobs(pairs, count, [&](int64_t i, int, const uint8_t* data, std::string& error) {
+        const auto [layer, expert] = pairs[i];
+        const uint64_t blob = layer == 0 ? first_fmt.bytes : second_fmt.bytes;
+        const uint64_t at = section + (layer == 0 ? 0 : layer0_bytes) + (uint64_t) expert * blob;
+        if (seen[i].fetch_add(1) != 0 || std::memcmp(data, bytes.data() + at, (size_t) blob) != 0) {
+            error = "an unaligned direct read returned the wrong bytes";
+            return false;
+        }
+        return true;
+    }, err);
+    source.close();
+    cudaFreeHost(odd);
+    require(ok, "bulk read of unaligned blobs failed: " + err);
+    for (const auto& visits : seen) require(visits.load() == 1, "bulk read of unaligned blobs omitted a request");
 }
 
 void test_complement_plan() {
@@ -182,6 +287,69 @@ void test_resident_lend_region() {
     require(choose_resident_keep_from({}, 0, 0, 0) == 0, "an empty cache");
 }
 
+// A 62 GiB machine with swap, one card, a third of the experts left in the file (issue #285): the tier leaves the OS
+// file cache its floor beside the reserve, so the experts read from the file and the rest of the system keep their RAM.
+void test_file_cache_keep() {
+    using basalt::core::FileCache;
+    using basalt::core::file_cache_floor;
+    using basalt::core::file_cache_keep;
+    using basalt::core::kMinFileCacheBytes;
+    using basalt::core::ram_tier_room;
+    constexpr uint64_t kGiB = 1ull << 30;
+    const FileCache flash{(uint64_t) (1.6 * kGiB), 3584ull << 20};   // a layer's experts, one prompt chunk's reads
+    const uint64_t avail = 55 * kGiB, reserve = 2 * kGiB, want = 67 * kGiB;
+    const uint64_t keep = file_cache_keep(avail, reserve, true, want, flash);
+    const uint64_t room = ram_tier_room(avail, reserve + keep, true);
+    require(room < want, "a third of the experts stay in the file");
+    require(keep >= kMinFileCacheBytes && keep >= flash.prompt_file_bytes, "the file cache keeps a prompt chunk's reads");
+    require(file_cache_floor(want - room, want, flash) <= keep, "the floor for what is left in the file is kept");
+    require(keep < 6 * kGiB, "the floor is a prompt chunk and two layers' file share, not more");
+    // all of it fits: nothing is read from the file, nothing is kept
+    require(file_cache_keep(avail, reserve, true, 40 * kGiB, flash) == 0, "a tier that holds every expert keeps no cache");
+    require(file_cache_floor(0, want, flash) == 0, "no file reads, no floor");
+    // small layers and no prompt reads: the minimum
+    require(file_cache_keep(avail, reserve, false, want, FileCache{kGiB / 4, 0}) == kMinFileCacheBytes,
+            "the file cache keeps at least its minimum");
+    // everything in the file (no RAM above the reserve): the whole largest layer twice and a chunk
+    require(file_cache_floor(want, want, FileCache{4 * kGiB, kGiB}) == 9 * kGiB + 2, "two whole layers and a chunk");
+}
+
+void test_ram_tier_room() {
+    using basalt::core::ram_tier_room;
+    using basalt::core::pin_tracking_bytes;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kBlob = 17407795;   // one expert, bytes
+    // The gate and the keep-what-fits budget share ram_tier_room(); the budget packs whole experts into it, so what it
+    // keeps always passes the gate, and the copy loses the shortfall plus less than one expert.
+    auto kept = [&](uint64_t physical, uint64_t reserve, uint64_t complement) {
+        const uint64_t budget = std::min(ram_tier_room(physical, reserve, true), complement);
+        return budget / kBlob * kBlob;
+    };
+    const uint64_t physical = 78 * kGiB + kGiB / 6, reserve = 2 * kGiB;
+    const uint64_t room = ram_tier_room(physical, reserve, true);
+    require(room + pin_tracking_bytes(room) <= physical - reserve, "a pinned copy and its tracking fit above the reserve");
+    require(physical - reserve - (room + pin_tracking_bytes(room)) < 64, "a pinned copy leaves no more than rounding");
+    require(ram_tier_room(physical, reserve, false) == physical - reserve, "a pageable copy takes all above the reserve");
+    require(ram_tier_room(10 * kGiB, 15 * kGiB, true) == 0, "a reserve above the RAM leaves no room");
+    // the whole complement fits
+    const uint64_t whole = 60 * kGiB;
+    require(whole <= room && kept(physical, reserve, whole) > whole - kBlob, "a complement that fits was cut");
+    // a small shortfall: the hottest experts that fit are kept, and the gate accepts them
+    const uint64_t small = room + 700 * (1ull << 20);
+    uint64_t k = kept(physical, reserve, small);
+    require(k > 0 && k <= room, "a small shortfall must keep what fits");
+    require(small - k < (small - room) + kBlob, "a small shortfall lost more than the shortfall");
+    // a big shortfall keeps the room, not nothing
+    k = kept(physical, reserve, 120 * kGiB);
+    require(k <= room && room - k < kBlob, "a big shortfall must keep the whole room");
+    // across readings: the kept bytes and their tracking never pass the reserve
+    for (uint64_t gb = 20; gb <= 120; ++gb)
+        for (uint64_t r = 0; r <= 16; r += 3) {
+            const uint64_t avail = gb * kGiB + 12345, kb = kept(avail, r * kGiB, 200 * kGiB);
+            require(kb + pin_tracking_bytes(kb) <= avail - std::min(avail, r * kGiB), "kept bytes went into the reserve");
+        }
+}
+
 void test_resident_exchange() {
     using namespace basalt::core;
     using namespace basalt::core::detail;
@@ -213,6 +381,31 @@ void test_resident_exchange() {
     require(offsets == before, "exchanging back did not restore the plan");
 }
 
+void test_home_regions() {
+    using namespace basalt::core::detail;
+    // two regions after a 1000-byte complement: [1000, 1300) and [1300, 1400)
+    std::vector<HomeRegion> regions(2);
+    regions[0].base = 1000; regions[0].bytes = 300;
+    regions[1].base = 1300; regions[1].bytes = 100;
+    require(home_region_find(regions, 1000, 100) == 0 && home_region_find(regions, 1200, 100) == 0, "a place in region 0");
+    require(home_region_find(regions, 1300, 100) == 1, "a place in region 1");
+    require(home_region_find(regions, 1250, 100) == -1, "a place straddling two regions was found");
+    require(home_region_find(regions, 999, 10) == -1 && home_region_find(regions, 1400, 1) == -1, "a place outside every region");
+    // a region is used while any expert's place lies in it
+    std::vector<uint64_t> offsets = {0, kNoCacheComplement, 1100, kNoCacheComplement};
+    require(home_region_used(regions[0], offsets) && !home_region_used(regions[1], offsets), "region use");
+    offsets[2] = kNoCacheComplement;   // the expert went back into a slot: its place is released
+    require(!home_region_used(regions[0], offsets), "a region with no expert is still used");
+    offsets[3] = 1399;
+    require(home_region_used(regions[1], offsets), "the last byte of a region");
+    // a release that leaves one expert in a region keeps the region; only the last release frees it
+    offsets = {1000, 1100, 1200, 1300};
+    offsets[0] = offsets[1] = kNoCacheComplement;
+    require(home_region_used(regions[0], offsets), "a region with one expert left was called unused");
+    offsets[2] = kNoCacheComplement;
+    require(!home_region_used(regions[0], offsets) && home_region_used(regions[1], offsets), "release of the last expert");
+}
+
 void test_cgroup_memory_budget() {
     using namespace basalt::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
@@ -220,16 +413,16 @@ void test_cgroup_memory_budget() {
 
     CgroupMemoryStat clean_cache{40 * GiB, 32 * GiB, 0, 0, true};
     require(cgroup_available_bytes(56 * GiB, clean_cache, bytes), "valid cgroup memory.stat was rejected");
-    require(bytes == 48 * GiB, "clean inactive file cache was not credited against the cgroup cap");
+    require(bytes == 48 * GiB - 56 * GiB / 64, "clean inactive file cache was not credited against the cgroup cap");
 
     CgroupMemoryStat dirty_cache{40 * GiB, 32 * GiB, 4 * GiB, 2 * GiB, true};
     require(cgroup_available_bytes(56 * GiB, dirty_cache, bytes), "valid dirty-cache counters were rejected");
-    require(bytes == 42 * GiB, "dirty/writeback pages were incorrectly counted as reclaimable");
+    require(bytes == 42 * GiB - 56 * GiB / 64, "dirty/writeback pages were incorrectly counted as reclaimable");
 
     CgroupMemoryStat oversized_inactive{10 * GiB, 20 * GiB, 0, 0, true};
     require(cgroup_available_bytes(12 * GiB, oversized_inactive, bytes),
             "valid oversized inactive-file counter was rejected");
-    require(bytes == 12 * GiB, "inactive-file accounting exceeded charged current usage");
+    require(bytes == 12 * GiB - 12 * GiB / 64, "inactive-file accounting exceeded charged current usage");
 
     const uint64_t max = std::numeric_limits<uint64_t>::max();
     CgroupMemoryStat large_counters{max, max, max - 1, max, true};
@@ -246,6 +439,47 @@ void test_cgroup_memory_budget() {
     bytes = 123;
     require(!cgroup_available_bytes(56 * GiB, missing_stat, bytes) && bytes == 0,
             "missing memory.stat counters did not fail closed");
+}
+
+// memory.stat text -> available bytes, with no /sys read.  A container's own reads sit on the active list, so the
+// file total (active + inactive) is what counts as reclaimable.
+void test_cgroup_memory_stat_text() {
+    using namespace basalt::core::detail;
+    constexpr uint64_t GiB = 1ull << 30;
+    auto gib = [](uint64_t n) { return std::to_string(n * GiB); };
+    CgroupMemoryStat stat;
+    uint64_t bytes = 0;
+    const uint64_t limit = 64 * GiB, current = 48 * GiB;
+
+    // file present: mostly active pages (inactive alone would credit 2 GiB)
+    require(parse_cgroup_memory_stat("anon 1\nfile " + gib(40) + "\ninactive_file " + gib(2) +
+                                         "\nactive_file " + gib(38) + "\nfile_dirty 0\nfile_writeback 0\n",
+                                     current, stat) && stat.file == 40 * GiB, "memory.stat with file was rejected");
+    require(cgroup_available_bytes(limit, stat, bytes), "file present: available refused");
+    require(bytes == (limit - (current - 40 * GiB)) - limit / 64, "active file pages were not counted reclaimable");
+
+    // file missing: the inactive list alone
+    require(parse_cgroup_memory_stat("inactive_file " + gib(2) + "\nfile_dirty 0\nfile_writeback 0\n", current, stat) &&
+                stat.file == 0, "memory.stat without file was rejected");
+    require(cgroup_available_bytes(limit, stat, bytes), "file missing: available refused");
+    require(bytes == 17 * GiB, "file missing: wrong fallback to inactive_file");
+
+    // dirty and writeback pages are not reclaimable
+    require(parse_cgroup_memory_stat("file " + gib(40) + "\ninactive_file " + gib(10) + "\nfile_dirty " + gib(6) +
+                                         "\nfile_writeback " + gib(2) + "\n", current, stat), "dirty text rejected");
+    require(cgroup_available_bytes(limit, stat, bytes), "dirty: available refused");
+    require(bytes == (limit - (current - 32 * GiB)) - limit / 64, "dirty/writeback pages counted reclaimable");
+
+    // the margin never exceeds half of what is reclaimable
+    require(parse_cgroup_memory_stat("file 640\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n", 1000, stat),
+            "small text rejected");
+    require(cgroup_available_bytes(64000, stat, bytes) && bytes == 64000 - 680, "margin exceeded half the reclaimable");
+
+    // malformed text fails closed
+    require(!parse_cgroup_memory_stat("inactive_file 1\nfile_dirty 0\n", current, stat), "missing writeback accepted");
+    require(!parse_cgroup_memory_stat("file 1\nfile 2\ninactive_file 1\nfile_dirty 0\nfile_writeback 0\n", current, stat),
+            "duplicate file accepted");
+    require(!parse_cgroup_memory_stat("inactive_file x\n", current, stat), "non-numeric value accepted");
 }
 
 // The host RAM probe with fake /proc and cgroup trees: v2 (a limit, "max", a missing or malformed limit), v1
@@ -273,7 +507,7 @@ void test_host_memory() {
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
-    require(probe("0::/box\n") && m.available == 36 * GiB && m.cgroup_limit == 48 * GiB, "v2 limit");
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB, "v2 limit");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max");
     put("fs/box/memory.max", "48G\n");
@@ -295,7 +529,7 @@ void test_host_memory() {
     put("fs/memory/docker/abc/memory.stat", "cache 1\ntotal_inactive_file " + std::to_string(6 * GiB) +
                                             "\ntotal_dirty " + std::to_string(1 * GiB) + "\ntotal_writeback " +
                                             std::to_string(1 * GiB) + "\n");
-    require(probe("4:memory:/docker/abc\n") && m.available == 26 * GiB && m.cgroup_limit == 32 * GiB,
+    require(probe("4:memory:/docker/abc\n") && m.available == 26 * GiB - 32 * GiB / 64 && m.cgroup_limit == 32 * GiB,
             "v1 page cache counted as used");
     // a v1 group not visible here, and no limit at the mount's root: MemAvailable alone
     require(probe("4:memory:/elsewhere\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull,
@@ -341,7 +575,7 @@ void test_host_memory_namespaced() {
         h.put("fs/unified/cgroup.controllers", "\n");
         const std::string self = "12:pids:" + id + "\n11:cpu,cpuacct:" + id + "\n4:memory:" + id +
                                  "\n1:name=systemd:" + id + "\n0::" + id + "\n";
-        require(h.probe(m, self) && m.available == 52 * GiB && m.cgroup_limit == 64 * GiB, "hybrid layout");
+        require(h.probe(m, self) && m.available == 52 * GiB - 64 * GiB / 64 && m.cgroup_limit == 64 * GiB, "hybrid layout");
         // the same without a limit on the container: MemAvailable alone
         h.put("fs/memory/memory.limit_in_bytes", "9223372036854771712\n");
         require(h.probe(m, self) && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "hybrid, unlimited");
@@ -362,7 +596,7 @@ void test_host_memory_namespaced() {
         v2.put("fs/memory.max", std::to_string(48 * GiB) + "\n");
         v2.put("fs/memory.current", std::to_string(16 * GiB) + "\n");
         v2.put("fs/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
-        require(v2.probe(m, "0::" + id + "\n") && m.available == 36 * GiB && m.cgroup_limit == 48 * GiB,
+        require(v2.probe(m, "0::" + id + "\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB,
                 "v2, hidden path");
         // the host's own root (no memory.max): MemAvailable alone
         fs::remove(v2.t.path / "fs/memory.max");
@@ -378,13 +612,18 @@ void test_host_memory_namespaced() {
 
 int main() {
     try {
+        test_home_regions();
         test_complement_plan();
         test_resident_lend_region();
         test_resident_exchange();
+        test_ram_tier_room();
+        test_file_cache_keep();
         test_cgroup_memory_budget();
+        test_cgroup_memory_stat_text();
         test_host_memory();
         test_host_memory_namespaced();
         test_native_variable_layout();
+        test_direct_read_unaligned_geometry();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

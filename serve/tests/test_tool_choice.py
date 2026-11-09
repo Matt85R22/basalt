@@ -13,11 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate, forced_call, tool_choice_of  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import REASONING_WRAP_UP, Service  # noqa: E402
+from serve.service import REASONING_CLOSE, Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
+TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 ARGS = "<parameter=q>\n2+2\n</parameter>\n</function>\n</tool_call>"
 
 
@@ -124,7 +124,7 @@ class OpenAI(Base):
     NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
 
     def chat(self, **extra):
-        return self.post("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "2+2?"}],
+        return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
                                                   "max_tokens": 400, "tools": FN, **extra})
 
     def call_of(self, code, b, stream):
@@ -177,7 +177,7 @@ class OpenAI(Base):
         finish, calls, reasoning = self.call_of(*self.chat(tool_choice="required", reasoning_budget_tokens=20), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
         first, second = self.engine.prompts
-        extra = self.tok.encode(REASONING_WRAP_UP + "<tool_call>\n<function=", parse_special=True)
+        extra = self.tok.encode(REASONING_CLOSE + "<tool_call>\n<function=", parse_special=True)
         self.assertEqual(second, first + self.tok.encode(CallingEngine.THOUGHT[:20]) + extra)
 
     def test_auto_absent_and_none_leave_it_to_the_model(self):
@@ -215,7 +215,7 @@ class Anthropic(Base):
     THINKING = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
 
     def msg(self, **extra):
-        return self.post("/v1/messages", {"model": "m", "max_tokens": 400, "tools": AN,
+        return self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "tools": AN,
                                           "messages": [{"role": "user", "content": "2+2?"}], **extra})
 
     def blocks(self, code, b, stream):
@@ -276,7 +276,7 @@ class Anthropic(Base):
 
 class Responses(Base):
     def resp(self, **extra):
-        return self.post("/v1/responses", {"model": "m", "input": "2+2?", "max_output_tokens": 400, "tools": RS,
+        return self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 400, "tools": RS,
                                            **extra})
 
     def calls(self, code, b):

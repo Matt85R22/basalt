@@ -1,51 +1,58 @@
-# The .basalt model file
+# `.basalt` model file
 
-A model is one file. It holds everything the engine, the server and the vision sidecar load: the weights, the
-tokenizer and chat template, the MTP drafter, the expert profile, the 8-bit hyper-connection copies, the vision
-projector, and the default sampling. It carries no engine flags: those come from `--config` or the command line.
+One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template, MTP or DSpark
+drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
+not in it.
 
-The layout diagram is in the [README](../README.md#models).
+- **Layout:** a 64 KiB header (magic `BASALTMF`, version 2, up to 511 named sections with offset, size and SHA-256), then sections aligned
+  to 2 MiB. Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).
+- **Versions:** the engine reads version 2 only. Version 1 files convert with
+  [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
+  [file format changes](basalt-file-changelog.md).
 
-- **Layout:** a 64 KiB header (magic `BASALTMF`, version, a table of up to 511 named sections, each with its offset,
-  size and SHA-256), then the sections, each aligned to 2 MiB so it can be memory-mapped or read with `O_DIRECT`.
-- **Sections:** `meta` (JSON: geometry, the source GGUF metadata, every tensor's type, shape and offset,
-  sampling, provenance and license), `tokenizer/*`, `dense`, `experts` and `experts.layout` (the routed
-  experts, laid out per layer), `gguf` (every non-expert source tensor), `mtp/*` (the drafter), `profile`, `hc8` and
-  `vision/*`. The authoritative description is [include/basalt/core/model_format.hpp](../include/basalt/core/model_format.hpp).
-- **Weights as published:** a pack built from a GGUF copies every tensor byte for byte, except with `--compat-bf16`,
-  for GGUFs that store the small projections the engine reads as BF16 in another type (it converts them and records
-  that in `meta`). The NVIDIA NVFP4 pack keeps NVIDIA's NVFP4 experts bit for bit and quantizes its dense tensors once
-  from BF16 ([below](#nvfp4-pack)).
-
-Build one from the source GGUF shards (give shard 1; the others are found beside it):
+## Build a pack from a GGUF
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--profile FILE] [--hc8 FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
 ```
 
-`python3 tools/convert/convert.py --help` describes every input.
+`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
+without the official tuned drafter is slower than the official file.
 
-## Packs
+## DeepSeek pack
 
-A pack you convert yourself from a GGUF, without the official files' expert profile, hc8 copies and tuned drafter, will be significantly slower than the official `.basalt` files. How precision is handled and how quality is measured: [precision](precision/index.md).
+- `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
+- `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, or MXFP4 rows of 136 in the NVFP4 pack), 2 MiB aligned.
+- `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
+- `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
-## NVFP4 pack
+```sh
+python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
+```
 
-The official NVFP4 file is NVIDIA's NVFP4 checkpoint
-([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), revision `fc694b54`)
-with the dense projections stored as 6-bit Q6_K instead of 8-bit Q8_0, which takes the tensor-core dense path in
-decode. The per-tensor breakdown and its quality are on the Hugging Face card.
+`--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
 
-Basalt's converter reads NVIDIA's safetensors directly (`convert.py --checkpoint`). It moves each expert's NVFP4 codes
-and scales into Basalt's blocks without changing a bit, quantizes each dense projection once from BF16, folds the "+1"
-of the norm weights into F32, puts the GDN value heads in the order the engine reads them, and writes the metadata and
-tokenizer from NVIDIA's `config.json`, tokenizer files and model card. `meta.checkpoint` records each step.
+## DeepSeek NVFP4 pack
 
-Build either variant yourself from NVIDIA's checkpoint. The base pack supplies only the drafter, vision projector and
-expert profile (and its `hc8` copies if it has any), copied byte for byte. The official file takes them from
-UD-Q4_K_XL, which has no `hc8`, so the engine makes the hyper-connection copies from NVIDIA's weights; use a base
-without `hc8` for the same result. The base's vocabulary must be NVIDIA's:
+From NVIDIA's checkpoint ([nvidia/DeepSeek-V4.1-Flash-1017-NVFP4](https://huggingface.co/nvidia/DeepSeek-V4.1-Flash-1017-NVFP4)),
+with the tokenizer, metadata, vision projector and DSpark drafter of a DeepSeek pack (`--sections-from`). The routed experts move
+bit for bit; the FP8 projections (32 x 32 block scales) become Q8_0 of their exact values, BF16 where the base pack reads BF16;
+the MXFP4 Engram rows are kept; each tensor is checked against the base pack's. `--stream-shards` lets the shards arrive while
+it runs (downloaded in file order by another process) and deletes each once used, so the disk holds the output and a shard or
+two (about 430 GB). The routed experts' shards and those holding the other tensors and the Engram tables are needed; the drafter
+and vision shards are not.
+
+```sh
+python3 tools/convert/convert.py --sections-from DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --checkpoint nvidia-ds \
+    --stream-shards --out DeepSeek-V4.1-Flash-1017-NVFP4.basalt --name "DeepSeek-V4.1-Flash-1017 NVFP4"
+```
+
+## Flash-Next NVFP4 pack
+
+The official file is NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),
+revision `fc694b54`) with dense projections as Q6_K. The converter reads the safetensors directly: experts move bit for bit, dense
+tensors are quantized once from BF16.
 
 ```sh
 hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54 --local-dir nvidia
@@ -59,16 +66,5 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --
     --out Qwen3.8-FN-NVIDIA-NVFP4-Q8.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
 ```
 
-`--mtp-dense FILE` replaces the dense part of the drafter copied from the base with a tuned layer. The file is the raw
-bytes of the `mtp/dense` section of an official IQ3_S, IQ3_XXS or Q2_0 pack (for example
-`ModelFile(path).read("mtp/dense")` from `tools/convert/model_file.py`); its size must match the base's section, and the
-converter records its SHA-256 in `meta.mtp.dense` with the tuning `self_distilled`. Add it to either command:
-
-```sh
-python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --checkpoint nvidia \
-    --mtp-dense tuned-mtp-dense.bin \
-    --out Qwen3.8-FN-NVIDIA-NVFP4.basalt --name "Qwen3.8-Flash-Next NVIDIA-NVFP4"
-```
-
-The output is about 122 GiB (the 8-bit variant 123 GiB). How NVFP4 is computed on each tier:
-[precision](precision/index.md).
+`--mtp-dense FILE` (the `mtp/dense` bytes of an official NVFP4, UD-IQ1_M, UD-IQ2_XS or UD-IQ3_XXS pack) swaps in a tuned drafter layer; the converter
+records it in `meta.mtp.dense`. Output is about 122 GiB (123 GiB for the 8-bit variant). The base's vocabulary must be NVIDIA's.

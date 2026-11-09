@@ -4,6 +4,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -74,14 +75,32 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
 
 int64_t process_id() { return (int64_t) GetCurrentProcessId(); }
 
-std::string python_interpreter(const std::string& src_dir) {
-    const std::string venv = src_dir + "/.venv/Scripts/python.exe";
+std::string host_os_name() { return "Windows"; }
+
+std::string python_interpreter(const std::string& root) {
+    const std::string venv = root + "/.venv/Scripts/python.exe";
     return path_executable(venv) ? venv : "python";
 }
 
 void prefer_oom_victim() {}
 
-bool gpu_peer_access() { return false; }
+bool keep_full_speed() {
+    PROCESS_POWER_THROTTLING_STATE s{};
+    s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    s.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;   // the process sets its execution speed itself
+    s.StateMask = 0;                                            // and it is never lowered
+    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) != 0;
+}
+
+bool gpu_memory_pages() { return true; }
+
+bool stderr_is_terminal() {
+    if (!_isatty(_fileno(stderr))) return false;
+    const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode = 0;
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
+    return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+}
 
 void set_stdio_binary() {
     _setmode(_fileno(stdin), _O_BINARY);
@@ -108,8 +127,16 @@ ThreadWaits threads_in_disk_wait() {
 
 int64_t process_id() { return (int64_t) getpid(); }
 
-std::string python_interpreter(const std::string& src_dir) {
-    const std::string venv = src_dir + "/.venv/bin/python";
+std::string host_os_name() {
+    std::ifstream in("/proc/sys/kernel/osrelease");
+    std::string rel;
+    std::getline(in, rel);
+    for (char& c : rel) c = (char) std::tolower((unsigned char) c);
+    return rel.find("microsoft") != std::string::npos || rel.find("wsl") != std::string::npos ? "WSL2" : "Linux";
+}
+
+std::string python_interpreter(const std::string& root) {
+    const std::string venv = root + "/.venv/bin/python";
     return path_executable(venv) ? venv : "python3";
 }
 
@@ -117,7 +144,12 @@ void prefer_oom_victim() {
     if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) { std::fputs("1000", f); std::fclose(f); }
 }
 
-bool gpu_peer_access() { return true; }
+bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
+
+// WSL2 reaches the GPU through the Windows driver, which pages
+bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+
+bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
 void set_stdio_binary() {}
 

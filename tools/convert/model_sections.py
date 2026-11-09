@@ -3,7 +3,6 @@
   dense / dense.index       float tensors in the form the engine reads, and the table of every non-expert tensor
   experts / experts.layout  per layer, n_expert blobs of [gate | up | down] rows, and where each layer starts
   mtp/dense, mtp/dense.index, mtp/experts  the draft layer from the BF16 `mtp.*` tensors (tools/convert/mtp_fetch.py)
-  profile                   the expert ranking from routing traces or an existing profile
 
 Sections are produced as byte-chunk iterators for ModelWriter.add_chunks. Needs numpy.
 """
@@ -15,14 +14,16 @@ import pathlib
 import re
 import struct
 import sys
-from collections import defaultdict, deque
+from collections import deque
 
 import numpy as np
 import os
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 import ggufq  # noqa: E402
+from arch import for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 
 
@@ -34,37 +35,12 @@ FLOAT = {"BF16", "F32", "F16"}
 ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
-# the PLE table comes from the `gguf` section, never the dense pool
-NOT_IN_DENSE = {"per_layer_token_embd.weight"}
-
-# float form the engine reads each dense tensor in (name without `blk.N.`); other forms are converted and recorded
-# in meta.conversions:
-#   F32 -> BF16 when exactly BF16 (low 16 bits zero)              exact, by default
-#   other F32, F16 or quantized -> BF16                           rounds (nearest-even): only with --compat-bf16
-#   F32 -> F16 (ple_conv1d)                                       index kind 3, narrowed by the loader
-#   F16 / BF16 -> F32                                             exact widening
-# tensors not listed are written as stored (floats) or served from the `gguf` section (quantized)
-FORM = {
-    "ffn_gate_inp.weight": "BF16", "ffn_gate_inp_shexp.weight": "BF16",
-    "hc_attn_down.weight": "BF16", "hc_attn_up.weight": "BF16", "hc_attn_inject.weight": "BF16",
-    "hc_ffn_down.weight": "BF16", "hc_ffn_up.weight": "BF16", "hc_ffn_inject.weight": "BF16",
-    "output_hc_down.weight": "BF16", "output_hc_up.weight": "BF16",
-    "indexer.k_proj.weight": "BF16", "indexer.q_proj.weight": "BF16",
-    "ssm_alpha.weight": "BF16", "ssm_beta.weight": "BF16",
-    "ple_key.weight": "BF16", "ple_value.weight": "BF16", "ple_conv1d.weight": "F16",
-    "attn_q_norm.weight": "F32", "attn_k_norm.weight": "F32", "hc_attn_norm.weight": "F32",
-    "hc_ffn_norm.weight": "F32", "output_hc_norm.weight": "F32", "indexer.q_norm.weight": "F32",
-    "indexer.k_norm.weight": "F32", "ple_norm_conv.weight": "F32", "ple_norm_key.weight": "F32",
-    "ple_norm_query.weight": "F32", "ssm_a": "F32", "ssm_conv1d.weight": "F32", "ssm_dt.bias": "F32",
-    "ssm_norm.weight": "F32",
-}
-# PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
-NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+QWEN = for_architecture("qwen4exp")
 
 
-def form_of(name: str):
-    return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
+def form_of(name: str, arch=QWEN):
+    return arch.form_of(name)
 
 
 # ------------------------------------------------------------------ the source model
@@ -108,17 +84,21 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, described=frozenset()):
+        """`described`: tensors whose shard may stop after its header; their names land in `short`."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
+        self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
                 n = t.expected_bytes()
-                if n is None or g.data_start + t.offset + n > size:
+                if n is not None and g.data_start + t.offset + n > size and t.name in described:
+                    self.short.add(t.name)
+                elif n is None or g.data_start + t.offset + n > size:
                     raise ConvertError(f"{p.name}: unsupported or truncated tensor {t.name}")
                 if t.name in self.where:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
@@ -172,10 +152,10 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
     return h
 
 
-def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
+def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool, arch=QWEN):
     """The dense form of one tensor: (index kind, stored bytes, destination bytes, record or None), or an error string.
         `record` describes a conversion for meta.conversions."""
-    form = form_of(name)
+    form = arch.form_of(name)
     if form is None or form == type_name:
         return KIND[type_name], raw.tobytes(), raw.nbytes, None
     values = _dequantize(raw, type_name)
@@ -223,8 +203,9 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False):
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN):
         self.model = model
+        self.arch = arch
         self.compat_bf16 = compat_bf16
         self.todo = []
         self.rows: list[list[str]] = []
@@ -232,14 +213,13 @@ class Dense:
         self.pool_bytes = 0
         problems = []
         for name, (g, t, p) in model.where.items():
-            if is_expert(name) or name in NOT_IN_DENSE:
+            if is_expert(name) or name in arch.not_in_dense:
                 continue
             if len(t.shape) > 2:
                 raise ConvertError(f"tensor {name} has {len(t.shape)} dimensions; the index holds two")
-            form = form_of(name)
+            form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and (
-                form is None or (name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
             self.todo.append((name, t, p, native))
@@ -257,7 +237,7 @@ class Dense:
                 continue
             raw = self.model.bytes(name)
             try:
-                got = convert_tensor(name, t.type_name, raw, self.compat_bf16)
+                got = convert_tensor(name, t.type_name, raw, self.compat_bf16, self.arch)
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -310,22 +290,28 @@ class Experts:
             if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
             per = [t.expected_bytes() // self.n_expert for t in ts]
-            if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-                raise ConvertError("layer %d: gate and up differ in type" % l)
             blob = sum(per)
-            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names))
+            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
             offset += blob * self.n_expert
         self.total = offset
 
     def layout_text(self) -> bytes:
-        head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
+        """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type, so every other
+            model stays readable by engines from before v7."""
+        mixed = any(gt != ut for _, gt, _, _, _, _, ut in self.layout)
+        if not mixed:
+            head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
+                    % (self.n_expert, self.total))
+            return (head + "".join("%d %d %d %d %d\n" % (l, gt, dt, off, blob)
+                                   for l, gt, dt, off, blob, _, _ in self.layout)).encode("utf-8")
+        head = ("# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert %d, total %d)\n"
                 % (self.n_expert, self.total))
-        return (head + "".join("%d %d %d %d %d\n" % (l, gt, dt, off, blob)
-                               for l, gt, dt, off, blob, _ in self.layout)).encode("utf-8")
+        return (head + "".join("%d %d %d %d %d %d\n" % (l, gt, dt, off, blob, ut)
+                               for l, gt, dt, off, blob, _, ut in self.layout)).encode("utf-8")
 
     def chunks(self, group: int = 32):
         """The blobs layer by layer, `group` experts at a time: each expert is [gate | up | down] of its slices."""
-        for l, gt, dt, off, blob, names in self.layout:
+        for l, gt, dt, off, blob, names, _ in self.layout:
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
@@ -515,68 +501,6 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
     if ids.size == 0 or (ids < 0).any() or (n_vocab is not None and (ids >= n_vocab).any()):
         raise ConvertError(f"{path}: an id lies outside the vocabulary" if ids.size else f"{path}: empty")
     return data
-
-
-# ------------------------------------------------------------------ the expert profile
-PROFILE_HEADER = struct.Struct("<5I")
-
-
-def read_trace(path, n_layers: int, n_expert: int) -> dict:
-    """(layer, expert) -> count over `--dump-routing` records (int32 layer, int32 k, k int32 ids, k float32 weights)."""
-    blob = pathlib.Path(path).read_bytes()
-    off, freq = 0, defaultdict(int)
-    while off + 8 <= len(blob):
-        layer, k = struct.unpack_from("<ii", blob, off)
-        off += 8
-        if k < 0 or off + 8 * k > len(blob):
-            raise ConvertError(f"{path}: a truncated routing record")
-        for e in struct.unpack_from("<%di" % k, blob, off):
-            if 0 <= layer < n_layers and 0 <= e < n_expert:
-                freq[(layer, e)] += 1
-        off += 8 * k
-    return freq
-
-
-def rank_pairs(freq: dict, n_layers: int, n_expert: int) -> list:
-    """Routed pairs, most frequent first, then every other pair interleaved across layers (expert-major)."""
-    ranked, seen = [], set()
-    for p, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0])):
-        seen.add(p)
-        ranked.append(p)
-    for e in range(n_expert):
-        for layer in range(n_layers):
-            if (layer, e) not in seen:
-                ranked.append((layer, e))
-    return ranked
-
-
-def build_profile(ranked: list, n_layers: int, n_expert: int) -> bytes:
-    """The profile section: version, n_layers, n_expert, slots, n_ranked (uint32), the pairs (uint16 layer, uint16
-        expert), then the n_layers x n_expert int32 rank table (-1: not ranked)."""
-    table = [[-1] * n_expert for _ in range(n_layers)]
-    for slot, (layer, e) in enumerate(ranked):
-        table[layer][e] = slot
-    out = [PROFILE_HEADER.pack(1, n_layers, n_expert, len(ranked), len(ranked))]
-    out += [struct.pack("<HH", layer, e) for layer, e in ranked]
-    out += [struct.pack("<%di" % n_expert, *row) for row in table]
-    return b"".join(out)
-
-
-def profile_info(blob: bytes, n_layers: int | None = None, n_expert: int | None = None) -> dict:
-    """Checks a profile section and describes it."""
-    if len(blob) < PROFILE_HEADER.size:
-        raise ConvertError("profile: too short to hold a header")
-    ver, nl, ne, slots, n = PROFILE_HEADER.unpack_from(blob, 0)
-    if (n_layers is not None and nl != n_layers) or (n_expert is not None and ne != n_expert):
-        raise ConvertError(f"profile: {nl}x{ne}, but the model is {n_layers}x{n_expert}")
-    want = PROFILE_HEADER.size + 4 * n + 4 * nl * ne
-    if len(blob) != want:
-        raise ConvertError(f"profile: {len(blob)} bytes, expected {want} for {n} pairs of {nl}x{ne}")
-    return {"version": ver, "n_layer": nl, "n_expert": ne, "slots": slots, "n_pairs": n,
-            "layout": "5 x u32 LE (version, n_layer, n_expert, slots, n_pairs); then pairs: n_pairs x (u16 layer, "
-                      "u16 expert) in rank order; then table: n_layer x n_expert x i32 LE, the rank of each "
-                      "(layer, expert) or -1",
-            "pairs_offset": PROFILE_HEADER.size, "table_offset": PROFILE_HEADER.size + 4 * n}
 
 
 # ------------------------------------------------------------------ the n-gram table from a per-tensor FP8 checkpoint

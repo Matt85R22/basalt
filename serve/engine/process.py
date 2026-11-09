@@ -4,31 +4,41 @@ Protocol (one line each):
   * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n>`, then `DONE ...`; `STOP` ends it early. `ERR ...` is a failure.
+  * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
+    raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text) and answers like a GEN, with
+    `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
+    The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> ...`;
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`).
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
-  * `ENC <image> <out> [<image> <out> ...]` (--vision-mmproj): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`.
+  * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
 
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
+from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
+from serve.prompt import PromptText
+from serve.util.console import tagged
+from serve.engine.progress import narrate_start, server_line, start_errors, start_failure_hint, start_last_line
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -44,6 +54,8 @@ PP_SLACK = 3.0
 # for good (the engine sits idle, so no watchdog fires). Generous: a cold model load is not a hang. A process that
 # says nothing for this long is ended, and the next request starts it again.
 ENGINE_READY_S = 900.0
+QUIT_S = 20.0            # an engine's time to end after QUIT
+QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it holds first
 ENGINE_REQUEST = re.compile(
     # "+ 12288 of 98179 read": a request cancelled during its prompt read
     r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
@@ -74,6 +86,49 @@ def engine_line(line: str) -> str:
     return line[:-2] + "\n" if line.endswith("\r\n") else line
 
 
+def info_facts(line: str) -> dict:
+    """The key=value facts of an `INFO` line, integers as ints."""
+    facts = {}
+    for kv in line.split()[1:]:
+        k, _, v = kv.partition("=")
+        facts[k] = int(v) if v.lstrip("-").isdigit() else v
+    return facts
+
+
+AUTO_FLAGS = "auto flags: "
+# the console's names: short ones, and `resident` is only the experts held in RAM, not the model
+AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
+
+
+def relay_auto_flags(line: str) -> bool:
+    """Print the engine's auto-picked flags as a server line; False when the line is not that line."""
+    if not line.startswith(AUTO_FLAGS):
+        return False
+    pairs = []
+    for item in line.rstrip("\n")[len(AUTO_FLAGS):].split(", "):
+        name, _, value = item.partition(" ")
+        pairs.append(f"{AUTO_NAMES.get(name, name)}={value.replace(' ', '')}" if value else name)
+    server_line(tagged("auto", " ".join(pairs)))
+    return True
+
+
+# First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
+# its log, such as a device-side trap message.
+PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
+                  "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
+
+
+def log_unparsed(line: str, log) -> None:
+    """Write an engine stdout line the server does not parse to the engine log, as it came."""
+    if line.startswith(PROTOCOL_LINES) or not line.strip() or not hasattr(log, "write"):
+        return
+    try:
+        log.write(line if line.endswith("\n") else line + "\n")
+        log.flush()
+    except (OSError, ValueError):                       # the log is gone (the engine is being replaced)
+        pass
+
+
 def frame_pipes(proc, stderr_pipe: bool) -> None:
     """Frame a child's pipes on `\n` alone, both directions: the text-mode default for a pipe writes `\r\n` on
     Windows, and ends a line at a `\r` that belongs to the line rather than ending it.  Only Popen's own text
@@ -96,10 +151,24 @@ def pump_lines(stream, sink) -> None:
 
 
 REQUEST_LINES = False    # --request-lines: echo the engine's per-request summary on stdout
-EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
+PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
+
+
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
+# Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
+REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
+                "a token id is outside the vocabulary", "this engine was started without --vision",
+                "the prompt cannot end in an image")
+
+
+def request_err(err: str, shown: str | None = None) -> ValueError:
+    """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
+    else EngineError."""
+    return (ValueError if err.startswith(REQUEST_ERRS) else EngineError)(err if shown is None else shown)
 
 
 class ProcessEngine:
@@ -110,7 +179,9 @@ class ProcessEngine:
     last_err = None                      # an ERR that was the last stdout line
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
+    quit_s = QUIT_S
 
     # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
     @property
@@ -129,14 +200,50 @@ class ProcessEngine:
             tl = self.__dict__.setdefault("_tl", threading.local())
             tl.last = value
 
+    # Windows of the request in progress on this thread: (windows, tokens in them), counted from the batch slot's
+    # `BT` lines.
+    def window_stats(self) -> tuple[int, int]:
+        tl = self.__dict__.setdefault("_wtl", threading.local())
+        return getattr(tl, "windows", 0), getattr(tl, "tokens", 0)
+
+    def _count_window(self, tokens: int) -> None:
+        tl = self.__dict__.setdefault("_wtl", threading.local())
+        tl.windows, tl.tokens = getattr(tl, "windows", 0) + 1, getattr(tl, "tokens", 0) + tokens
+
+    def _reset_windows(self) -> None:
+        tl = self.__dict__.setdefault("_wtl", threading.local())
+        tl.windows = tl.tokens = 0
+
+    # `read_ms`: prompt-read time of the request in progress, summed over its engine runs (per thread with batch slots).
+    @property
+    def read_ms(self) -> float:
+        if self.batch:
+            return getattr(self.__dict__.setdefault("_tl", threading.local()), "read_ms", 0.0)
+        return self.__dict__.get("_read_ms", 0.0)
+
+    @read_ms.setter
+    def read_ms(self, value: float):
+        self.__dict__["_read_ms"] = value
+        if self.batch:
+            self.__dict__.setdefault("_tl", threading.local()).read_ms = value
+
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
-        self.model_path = flag_value(args, "--native") or flag_value(args, "--pack") or "pack/full"
+        self.model_path = flag_value(args, "--model") or ""
+        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
+        if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
+            self.slot_cv = threading.Condition()
+        if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
+            self.sleep_lock = threading.RLock()
         self.ended, self.unloaded = True, True
-        self.max_context = int(flag_value(args, "--max-context") or 4096)
+        if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
+            self.loading, self.load_status = False, {}
+        self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
+        self.restore_s = 0.0             # the driver's part of the last wake
+        self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
         self.slot_drafts = {}
@@ -160,7 +267,7 @@ class ProcessEngine:
             visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
             gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
             narrator = threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), loading),
-                                        kwargs={"gpus": gpus}, daemon=True)
+                                        kwargs={"gpus": gpus, "on_progress": self._note_load}, daemon=True)
             narrator.start()
             # one follower per log, across restarts
             if REQUEST_LINES and os.path.abspath(log) not in _echoing:
@@ -168,15 +275,21 @@ class ProcessEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         sink = None if log else ProcessEngine.stderr_sink
         self.max_context = 0                            # before the new process is visible: never its predecessor's
-        self.proc = subprocess.Popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE if sink else self.log, text=True, encoding="utf-8",
-                                     bufsize=1, env=env)
+        try:
+            self.proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink else self.log,
+                                       text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+        except OSError as e:                            # missing or not executable: nothing started, so this is a start error
+            loading.set()                               # the narrator stops and the log handle goes back
+            if log:
+                self.log.close()
+            raise EngineStartError(f"the engine could not be started: {e}", log) from e
         frame_pipes(self.proc, sink is not None)
         if sink:
             threading.Thread(target=pump_lines, args=(self.proc.stderr, sink), daemon=True).start()
         # the lines come from a thread up to READY, so the read can time out and the rest of the stream stays for _pump
         ready_q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q), daemon=True).start()
+        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self.log), daemon=True).start()
         ready_deadline = time.monotonic() + ENGINE_READY_S
         timed_out = False
         while True:
@@ -190,10 +303,10 @@ class ProcessEngine:
                 continue
             if line is None:
                 break
+            if relay_auto_flags(line):
+                continue
             if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                self.info.update(info_facts(line))
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -235,19 +348,14 @@ class ProcessEngine:
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[server] warning: {asked} parallel requests asked, the engine runs {self.batch or 'one'}", flush=True)
-        groups = int(flag_value(args, "--batch-groups") or 1)
-        groups = groups if self.batch and groups > 0 and self.batch % groups == 0 else 1
-        gs = self.batch // groups if self.batch else 0
-        # slot order that spreads requests over the groups first: 0, gs, 2gs, .., 1, gs+1, ..
-        self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
+        self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         # tokens each slot holds (for prefix reuse by a conversation's next turn) and when it was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
-        if "slot_cv" not in self.__dict__:
-            self.slot_cv = threading.Condition()
+        if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.wait_lens: list[list[int]] = []        # their prompt lengths
             self.ctl_epoch = 0                          # times ctl was taken
@@ -260,13 +368,17 @@ class ProcessEngine:
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
+    def _note_load(self, status: dict) -> None:
+        self.load_status = status
+
     @staticmethod
-    def _ready_pump(proc, out: queue.Queue) -> None:
+    def _ready_pump(proc, out: queue.Queue, log=None) -> None:
         """The engine's first lines up to READY, for a read that can time out; None when its output closed first."""
         done = False
         try:
             for line in proc.stdout:
                 line = engine_line(line)
+                log_unparsed(line, log)
                 out.put(line)
                 if line.startswith("READY"):
                     done = True
@@ -278,11 +390,18 @@ class ProcessEngine:
                 out.put(None)
 
     def _pump(self):
-        proc, lines = self.proc, self.lines             # a restart replaces both
+        proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
         slot_q = self.slot_q
         line = None
         for line in proc.stdout:
             line = engine_line(line)
+            log_unparsed(line, log)
+            if line.startswith(AUTO_FLAGS):             # printed once, before READY; never a reply line
+                continue
+            if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
+                if self.proc is proc:
+                    self.info.update(info_facts(line))
+                continue
             if line.startswith(FATAL_PREFIXES):         # before batch routing
                 if self.proc is proc:
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
@@ -308,7 +427,7 @@ class ProcessEngine:
             q.put(None)
 
     def death_note(self) -> str:
-        """Why the engine most likely ended, from the end of its log: its own watchdog, else RAM."""
+        """What is known of why the engine ended: its exit code or signal and its last error line, never a guess."""
         if getattr(self, "silent_note", None):          # the server ended it
             return self.silent_note
         tail = ""
@@ -324,12 +443,23 @@ class ProcessEngine:
                 return "the engine's watchdog stopped it: " + line.strip()
         proc = self.proc                                 # None between restart's close and start
         rc = proc.poll() if proc is not None else None
+        if rc is None:
+            status = "the engine ended (no exit status)"
+        elif rc < 0:
+            try:
+                status = f"the engine was killed by {signal.Signals(-rc).name}"
+            except ValueError:
+                status = f"the engine was killed by signal {-rc}"
+        else:
+            status = f"the engine exited (code {rc})"
         if rc is not None and rc >= 0 and self.last_err:  # its last stdout words
-            return f"the engine exited (code {rc}) after it reported: {self.last_err}"
-        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("basalt", "ERR"))), "")
-        if rc is not None and rc >= 0 and last:          # it ended by itself
-            return f"the engine exited (code {rc}), last log line: {last}"
-        return "probably out of RAM (sudo dmesg | grep -i 'out of memory')"
+            return f"{status} after it reported: {self.last_err}"
+        lines = [x.strip() for x in tail.splitlines()]
+        err = next((x for x in reversed(lines) if ": error: " in x or x.startswith("ERR")), "")
+        if err:
+            return f"{status}, last error in its log: {err}"
+        last = next((x for x in reversed(lines) if x.startswith("basalt")), "")
+        return f"{status}, last log line: {last}" if last else f"{status}, nothing in its log"
 
     def alive(self) -> bool:
         proc = self.proc                                 # read once: restart()/close() may clear it
@@ -354,6 +484,7 @@ class ProcessEngine:
         """Start the engine again after it died; a start that exits before READY is retried."""
         info = dict(self.info)
         self.starting = True                     # prepare() answers 503 meanwhile
+        self.loading, self.load_status = True, {}
         try:
             self.close()
             for i in range(tries):
@@ -363,6 +494,8 @@ class ProcessEngine:
                     self.__init__(*self.spawn)
                     break
                 except EngineStartError:
+                    if self.proc is None:               # the program could not be started: a retry cannot help
+                        raise
                     try:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
@@ -374,18 +507,22 @@ class ProcessEngine:
                     time.sleep(self.RESTART_RETRY_S)
         finally:
             self.starting = False
+            self.loading = False
             with self.slot_cv:                   # wake the requests that waited through the restart
                 self.slot_cv.notify_all()
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
         f = line.split()
+        self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # conversation cache fields
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 13:                                  # decode lookups read from the expert file
+            self.last.update(file_reads=int(f[12]))
         if len(f) >= 15:                                  # prompt tokens actually read
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # experts read over PCIe
@@ -394,21 +531,66 @@ class ProcessEngine:
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """Resize the expert cache to leave `reserve_mib` free (None: the starting reserve); returns the engine's
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
+        return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
+
+    def can_sleep(self) -> bool:
+        return suspend.available()
+
+    def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
+        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
+        rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
+        why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
+        ValueError: not asleep (the engine is as it was)."""
+        with self.sleep_lock:
+            out = self._vram_command("SLEEP", timeout)
+            why = ram_check() if ram_check is not None else None
+            if why is None:
+                why = suspend.suspend(self.proc.pid)
+            if why is not None:
+                self._vram_command("WAKE", timeout)
+                raise ValueError(why)
+            self.asleep = True
+            return out
+
+    def wake(self, timeout: float = 120.0) -> dict:
+        """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. EngineDied when the GPU
+        state cannot come back (the engine is ended so the next request starts it again)."""
+        with self.sleep_lock:
+            t = time.time()
+            why = suspend.resume(self.proc.pid)
+            self.restore_s = time.time() - t
+            if why is None:
+                self.asleep = False
+                try:
+                    return self._vram_command("WAKE", timeout)
+                except ValueError as e:                 # its caches could not come back: start it again
+                    why = str(e)
+            self.asleep = False
+            self._silent(why)
+            raise EngineDied(why)
+
+    def eos_ids(self) -> set[int]:
+        """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
+        return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
+
+    def _vram_command(self, command: str, timeout: float) -> dict:
+        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
+        self.proc.stdin.write(command + "\n")
         self.proc.stdin.flush()
+        what = command.split()[0]
         deadline = time.time() + timeout
         while True:
             try:
                 line = self.lines.get(timeout=max(0.1, deadline - time.time()))
             except queue.Empty:
-                raise EngineDied("the engine did not answer the VRAM command") from None
+                raise EngineDied(f"the engine did not answer the {what} command") from None
             if line is None:
                 raise EngineDied("the engine ended")
             line = line.strip()
             if line.startswith("ERR"):
-                raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
+                raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
             if line.startswith("VRAM "):
                 out = {}
                 for kv in line.split()[1:]:
@@ -418,7 +600,7 @@ class ProcessEngine:
                 self.info["vram"] = out
                 return out
             if time.time() > deadline:
-                raise EngineDied("the engine did not answer the VRAM command")
+                raise EngineDied(f"the engine did not answer the {what} command")
 
     ENC_TIMEOUT_S = 300.0
 
@@ -462,26 +644,28 @@ class ProcessEngine:
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
+        """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
+        config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
+        penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
         keys = ""
         t = sampling.get("temperature")
-        if isinstance(t, (int, float)) and float(t) > 0.0:
+        if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
         tp = sampling.get("top_p")
-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
+        if _number(tp):
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the sampler keeps at most 64 candidates
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+        if _number(tk) and tk == int(tk):
+            keys += f" top_k={int(tk)}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        if _number(mp):
             keys += f" min_p={float(mp)!r}"
         rp = sampling.get("repetition_penalty")
-        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
+        rp_on = _number(rp) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
-        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
+        pf_on = _number(pf) and float(pf) != 0.0
         pp = sampling.get("presence_penalty")
-        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
+        pp_on = _number(pp) and float(pp) != 0.0
         if rp_on:
             keys += f" penalty_repeat={float(rp)!r}"
         if pf_on:
@@ -489,22 +673,20 @@ class ProcessEngine:
         if pp_on:
             keys += f" penalty_present={float(pp)!r}"
         if rp_on or pf_on or pp_on:
-            # a penalty needs a window; default to the last 64 tokens
+            # the window the penalties count over: the request's, else llama.cpp's default
             pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
-                keys += f" penalty_last_n={pln}"
-            else:
-                keys += " penalty_last_n=64"
+            keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
         seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
-            keys += f" seed={seed}"
+        if _number(seed) and seed == int(seed):
+            keys += f" seed={int(seed)}"
         # relaxed_drafting: this request's --relaxed-drafting threshold, 0 or false for exact sampling
         rd = sampling.get("relaxed_drafting")
         if rd is False:
             keys += " relax=0"
-        elif isinstance(rd, (int, float)) and not isinstance(rd, bool) and 0.0 <= float(rd) <= 1.0:
+        elif _number(rd):
             keys += f" relax={float(rd)!r}"
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY))
+        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+            + grammar_key(sampling.get(GRAMMAR_KEY))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -559,6 +741,12 @@ class ProcessEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("PL "):
+                self._note_live(line)
+                if not stopped and cancel.is_set():
+                    self._send("STOP")
+                    stopped = True
+                yield None
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
@@ -574,7 +762,7 @@ class ProcessEngine:
                     self._yielded = (int(f[1]), int(f[2]))
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
-                raise ValueError(line[4:].strip())
+                raise request_err(line[4:].strip())
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -680,6 +868,16 @@ class ProcessEngine:
             carry[0] += last["drafts_accepted"]
             carry[1] += last["drafts_offered"]
 
+    def _note_live(self, line: str):
+        """A `PL <position> <total> <ms> <tok/s>` line: the display's position and speed inside a chunk."""
+        f = line.split()
+        if len(f) >= 5 and f[1].isdigit() and f[2].isdigit():
+            self.progress = (int(f[1]), int(f[2]))
+            try:
+                self.prefill_tok_s_mean = float(f[4])
+            except ValueError:
+                pass
+
     def _note_first_reused(self, first: list, last0):
         """Keep the reused-prefix count of the request's first engine run: later runs of the same request (solo, then
         a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an earlier cache."""
@@ -688,11 +886,17 @@ class ProcessEngine:
             first.append(last["reused"])
 
     def _carry_run(self, carry: list[int], first: list, last0, final: bool):
-        """After an engine run: carry the draft counts and, at the request's last run, report the first run's reuse."""
+        """After an engine run: carry the draft counts and, at the request's last run, report the first run's reuse
+        and the prompt-read time of all its runs (a later run only re-reads the token the slot lacks)."""
         self._note_first_reused(first, last0)
         last = self.last
-        if final and first and isinstance(last, dict) and last is not last0:
-            last["reused"] = first[0]
+        if final and isinstance(last, dict) and last is not last0:
+            if first:
+                last["reused"] = first[0]
+            if self.read_ms > 0:
+                # the read count of the whole request belongs beside the read time of all its runs, else a later run
+                # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
+                last["prompt_ms"] = self.read_ms
             first.clear()
         self._carry_drafts(carry, final)
 
@@ -764,10 +968,14 @@ class ProcessEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress = None
+        self._reset_windows()
         keys = self.sampling_keys(sampling or {})
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
+
+        def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
+            return keys + (f" gprompt={len(ids)}" if out and " grammar=" in keys else "")
         ok = yield from self._take_control(cancel, len(prompt))
         if not ok:
             return
@@ -779,6 +987,7 @@ class ProcessEngine:
         yields, solo_again = 0, 0
         carry = [0, 0]            # draft counts (accepted, offered) of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
+        self.read_ms = 0.0             # the prompt-read time of every run this request makes
         try:
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
@@ -803,10 +1012,10 @@ class ProcessEngine:
                             reserved = solo_slot
                 if alone and left > 1:
                     if solo_slot is not None:
-                        head = f"SGENI {solo_slot} {left}{keys} {embeddings}" if embeddings else \
-                            f"SGEN {solo_slot} {left}{keys}"
+                        head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
+                            f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
-                        head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
+                        head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     run0, yield_sent = len(out), False
                     if solo_slot is not None:
@@ -851,7 +1060,7 @@ class ProcessEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids()):
                             self._carry_run(carry, first, last0, True)
                             return
                         self._carry_run(carry, first, last0, False)
@@ -900,7 +1109,7 @@ class ProcessEngine:
                     left = max(1, min(left, self.max_context - len(prompt) - SLOT_MARGIN))   # the slot's room
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
-                    head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+                    head = f"BGENI {slot} {left}{gen_keys()} {embeddings}" if embeddings else f"BGEN {slot} {left}{gen_keys()}"
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     self.slot_held[slot] = []               # admission overwrites the slot
                     phase = "admit"
@@ -952,6 +1161,7 @@ class ProcessEngine:
                         phase = "none"
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                     if line.startswith("BT "):
+                        self._count_window(len(line.split()) - 2)
                         for t in (int(x) for x in line.split()[2:]):    # a window's tokens for this slot, in order
                             out.append(t)
                             if cancel.is_set():
@@ -972,7 +1182,7 @@ class ProcessEngine:
                         # the slot holds the prompt and every token fed (all but the last)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                 and not (out and out[-1] in EOS_IDS))
+                                 and not (out and out[-1] in self.eos_ids()))
                         self._carry_run(carry, first, last0, not again)
                         if again:
                             # continue on the solo path
@@ -1067,6 +1277,10 @@ class ProcessEngine:
         `cancel` makes the engine STOP."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        text = ids if isinstance(ids, PromptText) else None
+        if text is not None and (getattr(self, "batch", 0) or embeddings or not self.info.get("text_prompt")):
+            ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
+            text = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -1075,7 +1289,15 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            if text is not None:
+                body = text.text
+                spans = text.byte_spans()
+                plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
+                clip = " clip=1" if text.clip else ""
+                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                                      f"{len(body.encode('utf-8'))}{plain}\n{body}")
+            else:
+                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -1115,6 +1337,12 @@ class ProcessEngine:
                     if cancel.is_set():
                         return
                     yield int(line[2:])
+                elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
+                        text.set_counted(int(f[1]), int(f[2]))
+                        allow = silence + min(int(f[1]), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+                    yield None
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -1127,6 +1355,11 @@ class ProcessEngine:
                     if cancel.is_set():
                         return
                     yield None                            # PP lines reset the 10 s wait, so heartbeat here
+                elif line.startswith("PL "):              # live progress inside a chunk: only the display moves
+                    self._note_live(line)
+                    if cancel.is_set():
+                        return
+                    yield None
                 elif line.startswith("RESUME "):          # reused tokens: the first chunk starts after them
                     try:
                         read_to = int(line.split()[1])
@@ -1138,7 +1371,8 @@ class ProcessEngine:
                     return
                 elif line.startswith("ERR"):
                     done = True
-                    raise ValueError(line[4:].strip())
+                    err = line[4:].strip()
+                    raise request_err(err, text.explain(err) if text is not None else None)
         finally:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
@@ -1183,13 +1417,17 @@ class ProcessEngine:
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
         if self.proc is None:
             return
+        with self.sleep_lock:                        # a sleep in progress ends first
+            if self.asleep:                          # its GPU state back first: QUIT runs CUDA calls
+                self.asleep = False
+                suspend.resume(self.proc.pid)
         try:
             if self.proc.poll() is None:
                 try:
                     self.proc.stdin.write("QUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # the engine must see EOF before shutdown
-                    self.proc.wait(timeout=20)
+                    self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
                     self.proc.wait(timeout=20)

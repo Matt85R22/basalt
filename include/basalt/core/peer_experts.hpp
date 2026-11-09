@@ -17,11 +17,14 @@
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,11 +34,6 @@ namespace basalt::core {
 /// the peer card writes into are then allocated with cudaHostAllocPortable; without a peer the flag stays off.
 void set_peer_portable(bool on);
 bool peer_portable();
-/// multi-GPU: whether the prompt path can take the peer (direct access both ways); set at startup, before the
-/// prompt path sizes its ring and buffers.  Without it the prompt path is the single-GPU one.
-void set_prompt_peer(bool on);
-bool prompt_peer();
-bool peers_access(int device);
 
 class PeerExperts {
 public:
@@ -48,12 +46,50 @@ public:
     /// as fit in the card's free memory minus `reserve_mib` (`max_slots` > 0 caps the count).  `exclusive`: no
     /// other tier holds these experts, so the fill is reported as model bytes placed, not as a copy.
     bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-              ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-              std::string& err, bool exclusive = false);
+              ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, int reserve_mib,
+              int64_t max_slots, std::string& err, bool exclusive = false);
+    /// `open` in two steps, for several peers sharing out one ranking: `prepare` takes the card's buffers (no slots),
+    /// `fill` sizes the slots for exactly `pick` and copies those experts in.
+    bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, std::string& err);
+    bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, std::string& err, bool exclusive = false);
+    /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
+    /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
+    /// and mapped too.
+    bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    /// The device bytes free for expert slots.
+    uint64_t room() const;
+    /// Slots of the given sizes; `admit` says which expert each holds and `fill_slot` copies it in (any thread).
+    bool open_slots(const std::vector<int64_t>& slot_bytes, std::string& err);
+    void admit(int64_t layer, int64_t expert, int32_t slot) { res_[(size_t) (layer * n_expert_ + expert)] = slot; }
+    bool fill_slot(int32_t slot, const uint8_t* src, uint64_t bytes);
+    /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
+    /// memory); `read_wait` waits for those queued.
+    void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
+    /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
+    /// `in + off` into the slot.
+    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    /// The copies queued from now on start after `ev` (an event of any card).
+    void copies_after(cudaEvent_t ev);
+    bool read_wait(std::string& err);
+    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
+    int64_t mark_in();
+    bool read_until(int64_t mark, std::string& err);
+    /// One token's share over the pinned activation `x`, in the layout given; the rows land in open_plain's rows.
+    bool launch_plain(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t k,
+                      const int32_t* kind, std::string& err);
+    /// The share of a window of `n_tok` rows over the pinned activations `x` [n_tok][n_embd]: entry t * k + j computes
+    /// ids[t * k + j] over row t where kind says so; the rows land at that entry of open_plain's rows.
+    bool launch_window(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
+                       int64_t k, const int32_t* kind, std::string& err);
+    /// A slot's bytes for an expert of `layer`.
+    static uint64_t slot_bytes(int64_t layer);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
-    static uint64_t device_overhead_bytes();
+    static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
+    /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
+    static void set_min_scratch(size_t bytes);
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
@@ -68,8 +104,26 @@ public:
     /// DEC_MOE: the residency table ([n_layers * n_expert] slot or -1) and a slot's device address.
     const std::vector<int32_t>& residency() const { return res_; }
     const uint8_t* slot_address(int32_t slot) { return cache_.device_slot(slot); }
-    /// Whether the primary (device 0) and the peer can read each other's memory directly (NVLink / PCIe P2P).
-    bool p2p() const { return p2p_; }
+    /// The tier's slots: a prompt-time stage on this card reads its experts there and lends the last ones.
+    const ExpertCache& cache() const { return cache_; }
+
+    /// A prompt-time stage on this card takes slots `first` and up for one prompt: their experts stop being resident,
+    /// and `lent` gets each one's residency index and slot.  No swap may be in flight (apply_pending first).
+    bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
+    /// Queues the copies that put the lent slots' experts back, from the expert source, on the refill stream.
+    bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
+    /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
+    bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
+    /// Between requests: every expert leaves its slot (the RAM copy keeps it) and the slots' VRAM goes back to the
+    /// driver; `wake` maps it again and copies each expert back into the slot it left.  Not with an exclusive tier (no
+    /// RAM copy to come back from).
+    bool sleep(std::string& err);
+    /// `wake` queues the copies; `wake_wait` waits for them and makes the experts resident again.  With `ready` (the
+    /// RAM copy being registered again) the copies run in source address order on a thread of their own, each once
+    /// `ready(src, bytes)` says its source is registered, while the caller refills the main card's cache.
+    bool wake(std::string& err, std::function<bool(const void*, uint64_t)> ready = nullptr);
+    bool wake_wait(std::string& err);
+    bool asleep() const { return !asleep_.empty(); }
 
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
@@ -88,19 +142,27 @@ public:
     /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.
     bool issue_pending(bool wait);
     bool has_pending() const { return !pending_.empty() || !evicting_.empty(); }
+    /// The residency indices (layer * n_expert + expert) of the experts the peer is taking in: the last round's picks
+    /// and any refill still landing.
+    std::vector<size_t> incoming() const;
     /// --peer-exclusive, once the RAM copy is built: the peer's experts have no RAM place.  Swaps then keep every
     /// expert somewhere: an evicted one goes to a free RAM place before its slot is reused, and a RAM place is freed
     /// once its expert is resident on the peer.  Nothing is read from the file for them.
     void set_exclusive(FileExpertSource* fsrc) { fsrc_ = fsrc; }
     bool exclusive() const { return fsrc_ != nullptr; }
     /// Keeps (layer, expert) in its slot (adapt does not evict it) until `reassign` takes the slot: its bytes are
-    /// being copied out over P2P.
+    /// being copied out.
     void hold(int64_t layer, int64_t expert) { hold_[(size_t) (layer * n_expert_ + expert)] = 1; }
     /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on device 0 (queued on `stream`).
     bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err);
-    /// PEER_PROMOTE: `in` moved to the primary, which gave up `out` (`blob`: its bytes in host memory).  The
-    /// slot `in` held takes `out`, resident at `apply_pending`.  Call only between verify windows.
-    bool reassign(int64_t layer, int32_t in, int32_t out, const uint8_t* blob, std::string& err);
+    /// PEER_PROMOTE: `in` of `layer` moved to the primary, which gave up `out` of `lout` (`blob`: its bytes in host
+    /// memory, a blob of the same size).  The slot `in` held takes `out`, resident at `apply_pending`.  Call only
+    /// between verify windows.
+    bool reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err);
+    /// Between requests: each (slot, residency index) of `want` holds that expert afterwards, copied from the expert
+    /// source; the slots it does not name keep theirs.  Lands any swap in flight first.  `moved` gets the slots
+    /// rewritten.  Not with an exclusive tier.
+    bool place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err);
 
     int64_t resident() const { return resident_; }
     /// the last launch writes its rows into the host rows itself (the caller must not touch them)
@@ -113,13 +175,15 @@ public:
 
 private:
     int device_ = -1;
-    bool p2p_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
+    std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
+    std::thread wake_thread_;                          ///< `wake` with `ready`: its copies
+    bool wake_failed_ = false;
     std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted
     /// `off` is the RAM place the victim is copied to, or `kHasPlace` when the victim already has one
     static constexpr uint64_t kHasPlace = ~0ull;
@@ -129,6 +193,8 @@ private:
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
     cudaStream_t stream_ = nullptr, refill_ = nullptr;
     cudaEvent_t refill_ev_ = nullptr;
+    std::vector<cudaEvent_t> marks_;                  ///< open_plain: mark_in's marks, reused in turn
+    int64_t marks_made_ = 0;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
@@ -137,6 +203,13 @@ private:
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+    float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
+    const float* x_host_ = nullptr;                   ///< open_plain: the last activations launched, and as this card
+    const float* x_map_ = nullptr;                    ///< addresses them
+    bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
+                       int64_t k, const int32_t* kind, std::string& err, float* out);
 };
 
 }  // namespace basalt::core

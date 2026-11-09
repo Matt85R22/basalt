@@ -4,11 +4,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <set>
+#include <string>
 #include <thread>
 #include <utility>
 
 #if defined(_WIN32)
-#include "affinity_win.hpp"
+#include "basalt/platform/win.hpp"
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -134,36 +137,27 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     return topo;
 }
 
-bool set_thread_affinity(int core, int worker) {
-    if (core < 0) return false;
-    return detail::set_thread_group_affinity(core, worker);
-}
-
-ThreadPlacement pin_current_thread(int core) {
-    if (core < 0) return {};
-    ThreadPlacement previous;
-    ULONG target = 0;
-    if (!detail::get_thread_cpu_sets(previous.ids) || !detail::cpu_set_for_core(core, target) ||
-        !SetThreadSelectedCpuSets(GetCurrentThread(), &target, 1)) {
-        std::fprintf(stderr, "basalt cpu pool: host CPU Set selection for processor %d failed: %lu; previous placement kept\n",
-                     core, (unsigned long) GetLastError());
-        return {};
+CpuInfo cpu_info() {
+    CpuInfo info;
+    char name[256] = {};
+    DWORD size = sizeof name;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString",
+                     RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS)
+        info.name = name;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<char> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            for (const char *p = buf.data(), *end = buf.data() + len; p < end;) {
+                const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+                if (e->Relationship == RelationProcessorCore) ++info.physical_cores;
+                p += e->Size;
+            }
+        }
     }
-    previous.valid = true;
-    return previous;
+    return info;
 }
-
-void restore_thread_affinity(const ThreadPlacement& previous) {
-    if (!previous.valid) return;
-    // Clearing an originally empty selection restores the process default rather than turning the caller's implicit
-    // all-group placement into an explicit single-group hard mask.
-    if (!SetThreadSelectedCpuSets(GetCurrentThread(), previous.ids.empty() ? nullptr : previous.ids.data(),
-                                  (ULONG) previous.ids.size()))
-        std::fprintf(stderr, "basalt cpu pool: host CPU Set restoration failed: %lu\n",
-                     (unsigned long) GetLastError());
-}
-
-void leave_host_core() {}
 
 #else
 // --------------------------------------------------------------------------------------------- Linux
@@ -233,10 +227,14 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         all_cpus.push_back(cl);
     }
 
-    topo.is_hybrid = (max_cap > 0 && max_cap > min_cap);
+    // A core class is a capacity band, not one value: cores of one class report different capacities.
+    // Cores above the midpoint of the extremes are the fast class; a gap under 10% is one class.
+    const long mid_cap = (max_cap + min_cap) / 2;
+    const bool cap_gap = max_cap > 0 && (long long) max_cap * 10 > (long long) min_cap * 11;
+    topo.is_hybrid = cap_gap;
     if (topo.is_hybrid) {
         for (const auto& cl : all_cpus) {
-            if (cl.cap == max_cap) {
+            if (cl.cap > mid_cap) {
                 if (!cl.is_sibling) topo.p_cores++;
                 topo.p_threads++;
             } else {
@@ -268,7 +266,7 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     std::vector<int> e_cores;
 
     for (const auto& cl : all_cpus) {
-        if (cl.cap == max_cap) {
+        if (cl.cap > mid_cap) {
             if (!cl.is_sibling) p_primaries.push_back(cl.cpu);
             else p_siblings.push_back(cl.cpu);
         } else {
@@ -289,70 +287,33 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     return topo;
 }
 
-bool set_thread_affinity(int core, int worker) {
-    if (core < 0) return false;
-    const int error = detail::pin_thread_to_cpu(core);
-    if (error != 0)
-        std::fprintf(stderr, "basalt cpu pool: affinity for worker %d (CPU %d) failed: %d; previous affinity kept\n",
-                     worker, core, error);
-    return error == 0;
-}
-
-ThreadPlacement pin_current_thread(int core) {
-    if (core < 0) return {};
-    ThreadPlacement previous;
-    int error = detail::get_thread_affinity(previous.ids);
-    if (error == 0) error = detail::pin_thread_to_cpu(core);
-    if (error != 0) {
-        std::fprintf(stderr, "basalt cpu pool: host affinity for CPU %d failed: %d; previous affinity kept\n", core, error);
-        return {};
+CpuInfo cpu_info() {
+    CpuInfo info;
+    // /proc/cpuinfo lists every logical CPU; a core is one (physical id, core id) pair
+    std::ifstream f("/proc/cpuinfo");
+    std::set<std::pair<std::string, std::string>> cores;
+    std::string line, pkg, core;
+    const auto value = [](const std::string& l) {
+        const size_t c = l.find(':');
+        if (c == std::string::npos) return std::string();
+        const size_t b = l.find_first_not_of(" \t", c + 1);
+        return b == std::string::npos ? std::string() : l.substr(b);
+    };
+    const auto flush = [&] {
+        if (!core.empty()) cores.insert({pkg, core});
+        pkg.clear();
+        core.clear();
+    };
+    while (std::getline(f, line)) {
+        if (line.empty()) flush();
+        else if (line.rfind("model name", 0) == 0 && info.name.empty()) info.name = value(line);
+        else if (line.rfind("physical id", 0) == 0) pkg = value(line);
+        else if (line.rfind("core id", 0) == 0) core = value(line);
     }
-    previous.valid = true;
-    return previous;
-}
-
-void restore_thread_affinity(const ThreadPlacement& previous) {
-    if (!previous.valid) return;
-    const int error = detail::set_thread_affinity(previous.ids);
-    if (error != 0)
-        std::fprintf(stderr, "basalt cpu pool: host affinity restoration failed: %d\n", error);
-}
-
-void leave_host_core() {
-    const int n = (int) sysconf(_SC_NPROCESSORS_CONF);
-    if (n <= 0) return;
-    cpu_set_t* own = CPU_ALLOC(n);
-    cpu_set_t* sib = CPU_ALLOC(n);
-    if (own != nullptr && sib != nullptr) {
-        const size_t bytes = CPU_ALLOC_SIZE(n);
-        CPU_ZERO_S(bytes, own);
-        CPU_ZERO_S(bytes, sib);
-        if (pthread_getaffinity_np(pthread_self(), bytes, own) == 0 && CPU_COUNT_S(bytes, own) == 1) {
-            int host = 0;
-            while (host < n && !CPU_ISSET_S(host, bytes, own)) ++host;
-            char path[96];
-            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", host);
-            if (std::FILE* f = std::fopen(path, "r")) {
-                char line[128] = {};
-                if (std::fgets(line, sizeof line, f) != nullptr) {
-                    for (const char* q = line; *q != '\0';) {   // "0,16" or "0-1"
-                        char* end = nullptr;
-                        const long lo = std::strtol(q, &end, 10);
-                        if (end == q) break;
-                        long hi = lo;
-                        if (*end == '-') { q = end + 1; hi = std::strtol(q, &end, 10); }
-                        for (long c = lo; c <= hi && c < n; ++c)
-                            if (c != host) CPU_SET_S((int) c, bytes, sib);
-                        q = *end != '\0' ? end + 1 : end;
-                    }
-                }
-                std::fclose(f);
-            }
-            if (CPU_COUNT_S(bytes, sib) > 0) (void) pthread_setaffinity_np(pthread_self(), bytes, sib);
-        }
-    }
-    if (own != nullptr) CPU_FREE(own);
-    if (sib != nullptr) CPU_FREE(sib);
+    flush();
+    info.physical_cores = (int) cores.size();
+    if (info.physical_cores == 0) info.physical_cores = (int) detect_cpu_topology(false).worker_cores.size();
+    return info;
 }
 
 #endif

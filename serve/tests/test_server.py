@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))   # the real tokenizer
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve import service as service_module  # noqa: E402
 from serve.engine.errors import EngineDied, EngineStartError, GpuBusy  # noqa: E402
@@ -31,7 +33,7 @@ from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CTX = 4096
-ANSWER = "xy" * 1000                             # alternating bytes: not one repeated token (ended at 256)
+ANSWER = "xy" * 1000
 
 
 class RecordingEngine(MockEngine):
@@ -45,7 +47,7 @@ class MaxTokens(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = RecordingEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -68,10 +70,10 @@ class MaxTokens(unittest.TestCase):
         """-> (status, body, prompt tokens, completion tokens); `budget` is merged into the request as given."""
         msgs = [{"role": "user", "content": text}]
         if api == "openai":
-            s, b = self.post("/v1/chat/completions", {"model": "m", "messages": msgs, **budget})
+            s, b = self.post("/v1/chat/completions", {"model": "basalt", "messages": msgs, **budget})
             u = b.get("usage", {})
             return s, b, u.get("prompt_tokens"), u.get("completion_tokens")
-        s, b = self.post("/v1/messages", {"model": "m", "messages": msgs, **budget})
+        s, b = self.post("/v1/messages", {"model": "basalt", "messages": msgs, **budget})
         u = b.get("usage", {})
         return s, b, u.get("input_tokens"), u.get("output_tokens")
 
@@ -87,11 +89,12 @@ class MaxTokens(unittest.TestCase):
         self.assertNotIn("enable_thinking", kw(thinking={"type": "enabled", "budget_tokens": 2048}))
         self.assertNotIn("enable_thinking", kw(output_config={"effort": "high"}))
         self.assertNotIn("enable_thinking", kw(reasoning_budget_tokens=30))
+        self.assertNotIn("enable_thinking", kw(thinking_budget_tokens=30))
 
     def test_count_tokens_is_the_prompt_messages_reads(self):
         # /v1/messages/count_tokens renders and tokenizes the same prompt /v1/messages would read, without running it
         msgs = [{"role": "user", "content": "how many tokens is this?"}]
-        s, b = self.post("/v1/messages/count_tokens", {"model": "m", "messages": msgs})
+        s, b = self.post("/v1/messages/count_tokens", {"model": "basalt", "messages": msgs})
         self.assertEqual(s, 200)
         s2, _, n_in, _ = self.call("anthropic", "how many tokens is this?", max_tokens=8)
         self.assertEqual(s2, 200)
@@ -142,7 +145,10 @@ class MaxTokens(unittest.TestCase):
                 s, b, _, _ = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 400)
                 self.assertIn("exceeds the context", b["error"]["message"])
-                self.assertIn("\"fit_max_tokens\": true", b["error"]["message"])     # says how to get past it
+                self.assertIn("--fit-max-tokens", b["error"]["message"])     # says how to get past it
+                self.assertIn('"fit-max-tokens": true', b["error"]["message"])
+                self.assertIn('"server" section', b["error"]["message"])
+                self.assertNotIn(".json", b["error"]["message"])
                 self.assertRegex(b["error"]["message"], r"at most \d+ here")
 
     def test_unset_budget_with_a_near_full_prompt(self):
@@ -185,7 +191,7 @@ class FitMaxTokens(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = RecordingEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), fit_max_tokens=True)
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), fit_max_tokens=True)
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -226,6 +232,9 @@ class ImageMarkers(unittest.TestCase):
             self.rows = self.dir / "img.sve"
             self.rows.write_bytes(b"rows")
 
+        def read(self, sources, allowed=None):
+            return sources
+
         def encode(self, sources):
             return self.rows, [3] * len(sources)
 
@@ -248,17 +257,37 @@ class ImageMarkers(unittest.TestCase):
                     vision = Fresh(d)
                     vision.extra = extra
                     svc = Service(MockEngine(tok, "ok", max_context=ctx), tok,
-                                  ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
+                                  ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), vision=vision)
                     with self.assertRaises(ValueError):
                         svc.prepare(msgs, None, {})
                     self.assertFalse((Path(d) / "req-test.sve").exists())
                     self.assertIsNone(svc.embeddings.path)
 
+    def test_refused_image_is_logged(self):
+        import contextlib
+        import io
+        tok = ByteTokenizer()
+
+        class Refuses:
+            def read(self, sources, allowed=None):
+                return sources
+
+            def encode(self, sources):
+                raise ValueError("the image could not be read: the image needs 528 expert-cache slots and 454 can be lent")
+
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image", "source": "x.png"}]}]
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                      vision=Refuses())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError, "528 expert-cache slots"):
+            svc.prepare(msgs, None, {})
+        self.assertIn("[server] error: the image could not be read: the image needs 528", out.getvalue())
+
     def test_literal_marker_with_an_image(self):
         import tempfile
         tok = ByteTokenizer()
         with tempfile.TemporaryDirectory() as d:
-            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
                           vision=self.FakeVision(d))
             pad = tok.encode("<|image_pad|>", parse_special=True)[0]
             for text in ("the docs say <|image_pad|> marks an image", "plain"):
@@ -285,7 +314,7 @@ class ImageMarkers(unittest.TestCase):
             return any(ids[i:i + len(part)] == part for i in range(len(ids) - len(part) + 1))
 
         with tempfile.TemporaryDirectory() as d:
-            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
                           vision=TwoPictures(d))
             pictures = [{"type": "image", "source": "a.png"}, {"type": "text", "text": "and"},
                         {"type": "image", "source": "b.png"}]
@@ -338,7 +367,7 @@ class LiteralThinkTags(unittest.TestCase):
     def setUpClass(cls):
         cls.tok = ThinkTokenizer()
         cls.svc = Service(MockEngine(cls.tok, "ok", max_context=CTX), cls.tok,
-                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.open, cls.close = (cls.tok.encode(t)[0] for t in ("<think>", "</think>"))
 
     def ids(self, messages, tools=None, **kw):
@@ -408,7 +437,7 @@ class LiteralControlTokens(unittest.TestCase):
     def setUpClass(cls):
         cls.tok = ThinkTokenizer()
         cls.svc = Service(MockEngine(cls.tok, "ok", max_context=CTX), cls.tok,
-                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.specials = [cls.tok.encode(t, parse_special=True)[0] for t in ("<|im_start|>", "<|im_end|>", "<|endoftext|>")]
 
     def ids(self, messages, tools=None, **kw):
@@ -497,7 +526,7 @@ class StopStrings(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = CountingEngine(tok, "</think>\n\n" + cls.ANSWER, max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -509,7 +538,7 @@ class StopStrings(unittest.TestCase):
     def post(self, api, stream, **extra):
         """-> (status, text, finish or stop_reason, stop_sequence, the streamed text pieces)"""
         path = "/v1/chat/completions" if api == "openai" else "/v1/messages"
-        body = {"model": "x", "max_tokens": 200, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+        body = {"model": "basalt", "max_tokens": 200, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
                 **extra}
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={
             "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
@@ -614,14 +643,14 @@ class EffortAtTheEnd(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
         self.svc = Service(MockEngine(self.tok, "ok", max_context=1 << 20), self.tok,
-                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                           ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
 
     def ids(self, messages, end, **kw):
         self.svc.effort_end = end
         return self.svc.encode_prompt(messages, None, kw)
 
     def checkpoint(self, ids, tail, resume=0):
-        """Where the engine checkpoints a prompt (the tokens before it), as generate.cpp's serve loop does."""
+        """Where the engine checkpoints a prompt (the tokens before it), as the serve loop (src/program/serve) does."""
         turn_at = next((i for i in range(len(ids) - 1, resume, -1) if ids[i] == self.TURN), -1)
         if turn_at > 0 and tail:
             i = next((i for i in range(turn_at - 1, resume, -1) if ids[i] == self.TURN), None)
@@ -690,7 +719,7 @@ class StatusNeedsTheKey(unittest.TestCase):
 
     def test_status(self):
         tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         svc.api_key = "k3y"
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}/status"
@@ -771,7 +800,7 @@ class UnfinishedToolCall(unittest.TestCase):
     def answers(self, script, max_tokens=500):
         """(finish reason, the call's arguments) from OpenAI and Anthropic, whole and streamed, for the model's `script`."""
         tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         tools = {"openai": [{"type": "function", "function": {"name": "write", "parameters": {
@@ -781,7 +810,7 @@ class UnfinishedToolCall(unittest.TestCase):
         try:
             for api, path in (("openai", "/v1/chat/completions"), ("anthropic", "/v1/messages")):
                 for stream in (False, True):
-                    body = {"model": "x", "max_tokens": max_tokens, "stream": stream, "tools": tools[api],
+                    body = {"model": "basalt", "max_tokens": max_tokens, "stream": stream, "tools": tools[api],
                             "messages": [{"role": "user", "content": "save my notes"}]}
                     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={
                         "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
@@ -854,7 +883,7 @@ class ClientShapes(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = RecordingPrompt(tok, "</think>\n\n2", max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -877,7 +906,7 @@ class ClientShapes(unittest.TestCase):
         return bytes(i for i in self.engine.last_ids if i < 256).decode("utf-8", "replace")
 
     def test_query_string(self):
-        body = {"model": "x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
+        body = {"model": "basalt", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
         for path in ("/v1/messages?beta=true", "/v1/chat/completions?api-version=1", "/v1/messages/?beta=true"):
             status, b = self.post(path, body)
             self.assertEqual(status, 200, (path, b))
@@ -886,7 +915,7 @@ class ClientShapes(unittest.TestCase):
 
     def test_anthropic_mid_conversation_system(self):
         status, b = self.post("/v1/messages?beta=true", {
-            "model": "x", "max_tokens": 50,
+            "model": "basalt", "max_tokens": 50,
             "system": [{"type": "text", "text": "You are terse."}],
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "1+1? digits only"}]},
@@ -900,7 +929,7 @@ class ClientShapes(unittest.TestCase):
 
     def test_openai_late_developer_and_system(self):
         status, b = self.post("/v1/chat/completions", {
-            "model": "x", "max_tokens": 50,
+            "model": "basalt", "max_tokens": 50,
             "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello"},
                          {"role": "assistant", "content": "hi"}, {"role": "developer", "content": "Now use digits."},
                          {"role": "system", "content": "Also this."}, {"role": "user", "content": "1+1?"}]})
@@ -916,15 +945,15 @@ class ClientShapes(unittest.TestCase):
             tpl = Path(d) / "chat_template.jinja"
             tpl.write_text("{% if messages[-1].role != 'user' %}{{ raise_exception('No user query found in messages.') }}"
                            "{% endif %}{{ messages[-1].content }}", encoding="utf-8")
-            template, self.svc.template = self.svc.template, ChatTemplate(tpl)
+            template, self.svc.template = self.svc.template, ChatTemplate.from_file(tpl)
             try:
                 status, b = self.post("/v1/chat/completions", {
-                    "model": "x", "max_tokens": 20, "messages": [{"role": "system", "content": "Only a system."}]})
+                    "model": "basalt", "max_tokens": 20, "messages": [{"role": "system", "content": "Only a system."}]})
                 self.assertEqual(status, 400, b)
                 self.assertIn("No user query found", b["error"]["message"])
             finally:
                 self.svc.template = template
-        status, b = self.post("/v1/chat/completions", {"model": "x", "max_tokens": 20,
+        status, b = self.post("/v1/chat/completions", {"model": "basalt", "max_tokens": 20,
                                                        "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(status, 200, b)                            # the server goes on
 
@@ -933,10 +962,10 @@ class ClientShapes(unittest.TestCase):
         encoded = json.dumps([{"role": "user", "content": "1+1?"}])
         for path in ("/v1/chat/completions", "/v1/messages"):
             with self.subTest(path=path):
-                status, b = self.post(path, {"model": "x", "max_tokens": 20, "messages": encoded})
+                status, b = self.post(path, {"model": "basalt", "max_tokens": 20, "messages": encoded})
                 self.assertEqual(status, 200, b)
                 self.assertIn("1+1?", self.prompt_text())
-                status, b = self.post(path, {"model": "x", "max_tokens": 20, "messages": ["hi"]})
+                status, b = self.post(path, {"model": "basalt", "max_tokens": 20, "messages": ["hi"]})
                 self.assertEqual(status, 400, b)
                 self.assertIn("messages must be a list of objects", b["error"]["message"])
 
@@ -949,10 +978,10 @@ class ClientShapes(unittest.TestCase):
         for path in ("/v1/chat/completions", "/v1/messages"):
             for tools in bad:
                 with self.subTest(path=path, tools=tools):
-                    status, b = self.post(path, {"model": "x", "max_tokens": 8, "messages": msgs, "tools": tools})
+                    status, b = self.post(path, {"model": "basalt", "max_tokens": 8, "messages": msgs, "tools": tools})
                     self.assertEqual(status, 400, b)
                     self.assertIn("tools", b["error"]["message"])
-        status, b = self.post("/v1/chat/completions", {"model": "x", "max_tokens": 8, "messages": msgs})
+        status, b = self.post("/v1/chat/completions", {"model": "basalt", "max_tokens": 8, "messages": msgs})
         self.assertEqual(status, 200, b)                            # the server goes on
 
     def test_a_tool_schema_that_is_not_an_object_is_a_400(self):
@@ -966,7 +995,7 @@ class ClientShapes(unittest.TestCase):
         for path, shapes in bad.items():
             for tools in shapes:
                 with self.subTest(path=path, tools=tools):
-                    status, b = self.post(path, {"model": "x", "max_tokens": 8, "messages": msgs, "tools": tools})
+                    status, b = self.post(path, {"model": "basalt", "max_tokens": 8, "messages": msgs, "tools": tools})
                     self.assertEqual(status, 400, b)
                     self.assertIn("tools[0] (f)", b["error"]["message"])
                     self.assertIn("must be an object", b["error"]["message"])
@@ -974,7 +1003,7 @@ class ClientShapes(unittest.TestCase):
                             ("/v1/chat/completions", [{"name": "f", "parameters": None}]),
                             ("/v1/messages", [{"name": "f", "input_schema": {}}])):
             with self.subTest(path=path, tools=tools):
-                status, b = self.post(path, {"model": "x", "max_tokens": 8, "messages": msgs, "tools": tools})
+                status, b = self.post(path, {"model": "basalt", "max_tokens": 8, "messages": msgs, "tools": tools})
                 self.assertEqual(status, 200, b)
 
     def test_well_formed_tools_still_work(self):
@@ -987,7 +1016,7 @@ class ClientShapes(unittest.TestCase):
                             ("/v1/messages", [{"name": "get_weather", "input_schema": {"type": "object"}}]),
                             ("/v1/messages", [])):
             with self.subTest(path=path, tools=tools):
-                status, b = self.post(path, {"model": "x", "max_tokens": 8, "messages": msgs, "tools": tools})
+                status, b = self.post(path, {"model": "basalt", "max_tokens": 8, "messages": msgs, "tools": tools})
                 self.assertEqual(status, 200, b)
                 if tools:
                     self.assertIn("get_weather", self.prompt_text())
@@ -1003,10 +1032,8 @@ class ClientShapes(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="basalt-vision-test-")), threading.Lock(), {}, 0, {}
         v.proc = mock.Mock(stdin=Gone())
-        with mock.patch.object(Vision, "load", return_value=b""), mock.patch.object(Vision, "normalize",
-                                                                                   return_value=b"png"):
-            with self.assertRaises(BrokenPipeError):
-                v.encode(["x"])
+        with self.assertRaises(BrokenPipeError):
+            v.encode([b"png"])
         self.assertEqual(list(v.dir.iterdir()), [])
         v.dir.rmdir()
 
@@ -1038,37 +1065,91 @@ class ClientShapes(unittest.TestCase):
             for fn in (openai_to_messages, anthropic_to_messages):
                 with self.subTest(bad=bad, fn=fn.__name__):
                     with self.assertRaisesRegex(ValueError, "messages must be a list of objects"):
-                        fn({"messages": bad})
+                        fn({"model": "basalt", "messages": bad})
         for calls in (["f"], "[1]", [{"function": "f"}], "{"):
             with self.subTest(calls=calls), self.assertRaisesRegex(ValueError, "tool_calls must be a list of objects"):
                 openai_to_messages({"messages": [{"role": "assistant", "content": "", "tool_calls": calls}]})
 
 
 class SamplingKeys(unittest.TestCase):
-    """The GEN line's sampling keys: top_k 0 or above 64 becomes 64; a penalty always carries its window."""
+    """The GEN line's sampling keys carry each value as sent; a penalty without a window gets the default one."""
 
     def keys(self, **sampling):
         return ProcessEngine.sampling_keys(sampling).split()
 
-    def test_top_k(self):
-        self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=0))
-        self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
-        for bad in (-1, True, 2.5, "20"):
-            self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
+    def test_values_as_sent(self):
+        for top_k in (10, 64, 65, 100, 0, -1, 248320):
+            self.assertIn(f"top_k={top_k}", self.keys(temperature=0.7, top_k=top_k))
+        self.assertIn("top_k=20", self.keys(temperature=0.7, top_k=20.0))     # a whole JSON number
+        self.assertIn("top_p=1.0", self.keys(temperature=0.7, top_p=1))
+        self.assertIn("min_p=0.0", self.keys(temperature=0.7, min_p=0))
+        for seed in (0, 1, -5, 2 ** 63):
+            self.assertIn(f"seed={seed}", self.keys(temperature=0.7, seed=seed))
+        self.assertFalse([k for k in self.keys(temperature=0) if k.startswith("temperature")])   # 0 is greedy
+        self.assertEqual(self.keys(), [])
 
     def test_relaxed_drafting(self):
         self.assertIn("relax=0.3", self.keys(temperature=1.0, relaxed_drafting=0.3))
         self.assertIn("relax=0", self.keys(temperature=1.0, relaxed_drafting=False))
         self.assertIn("relax=0.0", self.keys(temperature=1.0, relaxed_drafting=0))
-        for bad in (True, 1.5, -0.1, "0.3", None):
-            self.assertFalse([k for k in self.keys(temperature=1.0, relaxed_drafting=bad) if k.startswith("relax")], bad)
 
     def test_penalty_window(self):
         self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
+        self.assertIn("penalty_last_n=0", self.keys(repetition_penalty=1.1, penalty_last_n=0))
         self.assertFalse([k for k in self.keys(temperature=0.7) if k.startswith("penalty")])
+
+
+class SamplingChecked(unittest.TestCase):
+    """A request's sampling value out of range is a 400 naming the field; one in range is never changed."""
+
+    def test_the_rules(self):
+        from serve.config import checked_sampling
+        good = {"temperature": 0, "top_p": 1, "top_k": 0, "min_p": 1, "presence_penalty": -1.5,
+                "frequency_penalty": 2, "repetition_penalty": 1.1, "penalty_last_n": 4096, "seed": 0,
+                "relaxed_drafting": False}
+        checked_sampling(good)
+        checked_sampling({"top_k": -1, "seed": -7, "top_k_unknown": "x", "temperature": None})
+        bad = [("temperature", -0.1), ("temperature", float("nan")), ("temperature", "0.7"), ("top_p", 0),
+               ("top_p", 1.5), ("top_k", -2), ("top_k", 2.5), ("top_k", True), ("min_p", 1.5),
+               ("repetition_penalty", 0), ("presence_penalty", float("inf")), ("penalty_last_n", 4097),
+               ("penalty_last_n", -1), ("seed", 1.5), ("seed", 2 ** 64), ("relaxed_drafting", 1.5),
+               ("relaxed_drafting", True)]
+        for key, value in bad:
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"^{key}: expected"):
+                checked_sampling({key: value})
+
+    def test_a_bad_value_is_a_400_before_the_stream(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")), port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for path, body in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                               ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+                               ("/v1/responses", {"input": "hi"})):
+                for stream in (False, True):
+                    with self.subTest(path=path, stream=stream):
+                        data = {"model": "basalt", "max_tokens": 4, "top_k": -3, "stream": stream, **body}
+                        req = urllib.request.Request(base + path, headers={"Content-Type": "application/json"},
+                                                     data=json.dumps(data).encode())
+                        with self.assertRaises(urllib.error.HTTPError) as cm:
+                            urllib.request.urlopen(req, timeout=30)
+                        with cm.exception as e:
+                            self.assertEqual(e.code, 400)
+                            self.assertIn("top_k", e.read().decode())
+            self.assertEqual(engine.requests, [])
+            data = {"model": "basalt", "max_tokens": 4, "top_k": 1000, "seed": 0,
+                    "messages": [{"role": "user", "content": "hi"}]}
+            req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
+                                         data=json.dumps(data).encode())
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+            self.assertIn(" top_k=1000", ProcessEngine.sampling_keys(engine.requests[0][1]))
+            self.assertIn(" seed=0", ProcessEngine.sampling_keys(engine.requests[0][1]))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class GpuChoice(unittest.TestCase):
@@ -1087,8 +1168,8 @@ class GpuChoice(unittest.TestCase):
         from serve.engine.vision import Vision
         for gpu, want in ((True, ["--gpu"]), (False, [])):
             with mock.patch.object(Vision, "_start"):
-                v = Vision({"vision_bin": "x", "mmproj": "m", "model": "t", "gpu": gpu})
-            self.assertEqual(v.spawn[0], ["x", "--mmproj", "m", "--model", "t"] + want)
+                v = Vision({"vision_bin": "x", "model": "t", "gpu": gpu})
+            self.assertEqual(v.spawn[0], ["x", "--model", "t"] + want)
             shutil.rmtree(v.dir, ignore_errors=True)
 
     def test_engine_vision_sends_one_enc_for_the_uncached_images(self):
@@ -1105,16 +1186,14 @@ class GpuChoice(unittest.TestCase):
         v = EngineVision({})
         v.attach(Eng())
         try:
-            with mock.patch.object(EngineVision, "load", side_effect=lambda s: s.encode()), \
-                    mock.patch.object(EngineVision, "normalize", side_effect=lambda d: d):
-                _, first = v.encode(["a", "b", "a"])
-                self.assertEqual(len(sent), 1)
-                self.assertEqual(len(sent[0]), 2)                       # the repeat is one image
-                self.assertEqual(first, [10, 11, 10])
-                v.encode(["b", "a"])                               # cached: the engine is not asked again
-                self.assertEqual(len(sent), 1)
-                self.assertEqual(v.encode(["c"])[1], [10])
-                self.assertEqual(len(sent), 2)
+            _, first = v.encode([b"a", b"b", b"a"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(len(sent[0]), 2)                       # the repeat is one image
+            self.assertEqual(first, [10, 11, 10])
+            v.encode([b"b", b"a"])                             # cached: the engine is not asked again
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(v.encode([b"c"])[1], [10])
+            self.assertEqual(len(sent), 2)
             self.assertEqual(list(v.dir.glob("*.img")), [])             # the temporary images are removed
             self.assertTrue(v.alive())
         finally:
@@ -1136,48 +1215,59 @@ class GpuChoice(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot read the image /x"):
             e.encode_images([("/x", "/x.sve")])
 
-    def test_vision_startup_line(self):
-        from serve.engine.vision import vision_line
-        name = lambda i: f"card{i}"
-        self.assertEqual(vision_line(None, {}), "[server] vision mode: off")
-        cpu = vision_line({"gpu": False, "mode": "cpu"}, {}, 2.34)
-        self.assertRegex(cpu, r"^\[server\] vision mode: cpu, \d+ threads, ready in 2\.3 s$")
-        self.assertEqual(vision_line({"gpu": True, "mode": "peer"}, {"gpu": "0,1"}, 5.0, name=name),
-                         "[server] vision mode: peer, GPU 1 (card1), ready in 5.0 s")
-        self.assertEqual(vision_line({"gpu": True, "mode": "peer"}, {"gpu": "0"}, 5.0, name=lambda i: None),
-                         "[server] vision mode: peer, GPU 0, ready in 5.0 s")
-        self.assertEqual(vision_line({"gpu": True, "mode": "on"}, {"gpu": "0,1"}, 5.0, name=name),
-                         "[server] vision mode: on, GPU 0 (card0), ready in 5.0 s")
-        self.assertEqual(vision_line({"gpu": True, "mode": "dynamic"}, {"gpu": "0,1"}, 0.0, name=name),
-                         "[server] vision mode: dynamic, GPU 0 (card0), loads per image")
+    def test_vision_startup_item(self):
+        from serve.engine.vision import vision_item
+        self.assertIsNone(vision_item(None, {}))
+        self.assertEqual(vision_item({"gpu": False, "mode": "cpu"}, {}), "vision=cpu")
+        self.assertEqual(vision_item({"gpu": True, "mode": "1"}, {"gpu": "0,1"}), "vision=gpu1")
+        self.assertEqual(vision_item({"gpu": True, "mode": "dynamic"}, {"gpu": "0,1"}), "vision=gpu0")
 
     def test_vision_device(self):
-        from unittest import mock
-        from serve.engine.vision import child_env, vision_env
-        cfg = {"gpu": "0,1"}
-        env = child_env(cfg)
-        venv = vision_env(cfg, env)                         # peer: the second card
-        self.assertEqual(venv["CUDA_VISIBLE_DEVICES"], "1")
-        self.assertEqual(venv["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
-        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
-        main = vision_env(cfg, env, "on")                 # true: the model's own card
-        self.assertEqual(main["CUDA_VISIBLE_DEVICES"], "0")
-        self.assertEqual(main["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
-        self.assertIs(vision_env({"gpu": "0"}, env), env)   # one card listed: the engine's environment
-        self.assertIs(vision_env({"gpu": "0"}, env, "on"), env)
-        with mock.patch("serve.engine.modelfile.gpu_count", return_value=1):
-            self.assertIs(vision_env({}, env), env)         # none listed, one card
-        with mock.patch("serve.engine.modelfile.gpu_count", return_value=2):
-            self.assertEqual(vision_env({}, env)["CUDA_VISIBLE_DEVICES"], "1")
-            self.assertIs(vision_env({}, env, "on"), env)
+        from serve.engine.vision import child_env, vision_card, vision_env
+        env = child_env({"gpu": "0,1"})
+        pinned = vision_env(env, "2")                       # the sidecar's own card, in gpu's numbering
+        self.assertEqual(pinned["CUDA_VISIBLE_DEVICES"], "2")
+        self.assertEqual(pinned["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(vision_env(env, 2)["CUDA_VISIBLE_DEVICES"], "2")   # a number as well as a string
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")                # the engine's environment untouched
+        self.assertIs(vision_env(env, "cpu"), env)                          # the other modes inherit it
+        self.assertIs(vision_env(env, "dynamic"), env)
+        self.assertIsNone(vision_card("off"))
+        self.assertEqual(vision_card("3"), 3)
+
+    def test_model_plan(self):
+        from serve.engine.vision import check_gpu, gpu_text, model_plan
+        self.assertEqual(gpu_text([0, 1]), "0,1")
+        self.assertEqual(gpu_text(1), "1")
+        self.assertEqual(gpu_text(None), "")
+        for good in (None, "", "auto", "0", "1,0", [0, 1]):
+            check_gpu(good)
+        for bad in ("a,b", "0,0", "-1", "0,"):
+            with self.assertRaises(ValueError):
+                check_gpu(bad)
+        ok = mock.Mock(returncode=0, stderr="",
+                       stdout='{"devices":"1,0","cards":[{"smi":1},{"smi":0}],"notes":[],"warning":"","error":""}\n')
+        with mock.patch("subprocess.run", return_value=ok) as run:
+            self.assertEqual(model_plan("/x/basalt", "/m.basalt", "1,0", ["--kv", "int8"])["devices"], "1,0")
+            self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--kv", "int8", "--gpu-plan", "--gpu", "1,0"])
+            model_plan("/x/basalt", "/m.basalt", None, [])
+            self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--gpu-plan"])
+        bad = mock.Mock(returncode=2, stderr="", stdout='{"devices":"","cards":[],"notes":[],"warning":"","error":"gpu 2: 2 GPUs are visible (0-1)"}')
+        with mock.patch("subprocess.run", return_value=bad), self.assertRaisesRegex(ValueError, "2 GPUs are visible"):
+            model_plan("/x/basalt", "/m.basalt", "2", [])
+        refused = mock.Mock(returncode=2, stdout="", stderr="basalt: error: unknown argument: --kv\nusage: basalt\n")
+        with mock.patch("subprocess.run", return_value=refused), self.assertRaisesRegex(ValueError, "unknown argument: --kv"):
+            model_plan("/x/basalt", "/m.basalt", None, ["--kv", "int8"])
+        with mock.patch("subprocess.run", side_effect=OSError), self.assertRaisesRegex(ValueError, "could not check"):
+            model_plan("/x/basalt", "/m.basalt", "auto", [])
 
     def test_vision_modes(self):
         from serve.engine.vision import vision_mode
-        for given, want in ((None, "off"), ("off", "off"), ("on", "on"), ("Peer", "peer"), ("dynamic", "dynamic"),
-                            ("cpu", "cpu")):
+        for given, want in ((None, "off"), ("off", "off"), ("dynamic", "dynamic"), ("cpu", "cpu"),
+                            ("2", "2"), (1, "1"), ("01", "1")):
             self.assertEqual(vision_mode(given), want)
-        for bad in (True, False, "true", "false", "gpu"):
-            with self.assertRaisesRegex(ValueError, "vision: use one of on, off, peer, dynamic, cpu"):
+        for bad in (True, False, "true", "false", "gpu", "on", "peer", "-1", "1.5", "٢", "²"):
+            with self.assertRaisesRegex(ValueError, "vision: use one of off, dynamic, cpu or a GPU number"):
                 vision_mode(bad)
 
 
@@ -1230,7 +1320,7 @@ class ClientHangUp(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = SlowPromptEngine(tok, "</think>\n\nOK", max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.port = cls.httpd.server_address[1]
 
@@ -1241,7 +1331,7 @@ class ClientHangUp(unittest.TestCase):
 
     def hang_up(self, stream):
         import socket as so
-        body = json.dumps({"model": "x", "max_tokens": 20, "stream": stream,
+        body = json.dumps({"model": "basalt", "max_tokens": 20, "stream": stream,
                            "messages": [{"role": "user", "content": "a long prompt"}]}).encode()
         c = so.create_connection(("127.0.0.1", self.port))
         c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
@@ -1267,7 +1357,7 @@ class EngineDeath(unittest.TestCase):
     def test_error_then_restart(self):
         tok = ByteTokenizer()
         eng = DyingEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX)
-        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
@@ -1281,13 +1371,13 @@ class EngineDeath(unittest.TestCase):
                     with e:
                         return e.code, e.read().decode()
             msgs = [{"role": "user", "content": "hi"}]
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50, "stream": True})
+            code, text = post({"model": "basalt", "messages": msgs, "max_tokens": 50, "stream": True})
             self.assertEqual(code, 200)
             self.assertIn('"error"', text)
             self.assertIn("stopped unexpectedly", text)
             self.assertTrue(text.rstrip().endswith("data: [DONE]"))
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
+            code, text = post({"model": "basalt", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
             self.assertEqual(eng.restarts, 1)
             self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 50)
@@ -1303,13 +1393,13 @@ class EngineDeath(unittest.TestCase):
                 raise ValueError("verify: layer 31 never rang (an illegal memory access was encountered)")
 
         tok = ByteTokenizer()
-        svc = Service(ErrEngine(tok, ANSWER, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(ErrEngine(tok, ANSWER, max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            for path, body in [("/v1/chat/completions", {"model": "m", "stream": True, "max_tokens": 20,
+            for path, body in [("/v1/chat/completions", {"model": "basalt", "stream": True, "max_tokens": 20,
                                                           "messages": [{"role": "user", "content": "hi"}]}),
-                               ("/v1/messages", {"model": "m", "stream": True, "max_tokens": 20,
+                               ("/v1/messages", {"model": "basalt", "stream": True, "max_tokens": 20,
                                                  "messages": [{"role": "user", "content": "hi"}]})]:
                 req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                              headers={"Content-Type": "application/json"})
@@ -1346,12 +1436,12 @@ class DraftCounts(unittest.TestCase):
             "DONE 4 20 40.0 30.0 stop 7 12 0",                  # 7 of 12 drafts accepted
             "DONE 4 20 40.0 30.0 stop",                          # an engine that reports no drafts
             "DONE 4 20 40.0 30.0 stop 3 5 0 9 10"])
-        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
             for _ in range(3):
-                body = json.dumps({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]})
+                body = json.dumps({"model": "basalt", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]})
                 with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body.encode(),
                                                                    headers={"Content-Type": "application/json"}),
                                             timeout=30) as r:
@@ -1374,43 +1464,64 @@ class PcieShare(unittest.TestCase):
             "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 25",     # 25 more over PCIe: 20% of 125 routed
             "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 0",
             "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20"])       # an older engine
-        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             for _ in range(3):
                 list(svc.run(tok.encode("hi"), False, None, 10, {}, threading.Event()))
         rows = list(svc.history)
         self.assertEqual([r["hit_rate"] for r in rows], [0.6, 0.6, 0.6])
         self.assertEqual([r["pcie_share"] for r in rows], [0.2, 0.0, None])
-        self.assertIn("expert cache 60.0% hit (+20.0% of the routed experts over PCIe)", out.getvalue())
+        self.assertIn("end=length  hit=60.0%  pcie=20.0%", out.getvalue())
 
 
-class RepeatStop(unittest.TestCase):
-    """One token repeated repeat_stop_tokens times in a row ends the reply as "length"; 0 turns it off."""
+class SsdShare(unittest.TestCase):
+    """The decode's lookups read from the expert file are their own share of everything routed."""
 
-    def run_reply(self, script, limit=None):
+    def test_history(self):
         tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        if limit is not None:
-            svc.repeat_stop_tokens = limit
-        ids = tok.encode("hi")
+        engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX, done_lines=[
+            "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 5 0.0 20 25",     # 5 of 125 routed from the file: 4%
+            "DONE 4 20 40.0 30.0 stop 3 5 0 60 100 0 0 0.0 20 25"])
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            done = [x for kind, x in svc.run(ids, False, None, 3000, {}, threading.Event()) if kind == "done"][0]
-        return done, out.getvalue()
+            for _ in range(2):
+                list(svc.run(tok.encode("hi"), False, None, 10, {}, threading.Event()))
+        self.assertEqual([r["ssd_share"] for r in svc.history], [0.04, None])
+        self.assertIn("pcie=20.0%  ssd=4.0%", out.getvalue())
 
-    def test_a_long_run_is_ended(self):
-        done, log = self.run_reply("ok " + "!" * 1000 + " never")
-        self.assertEqual(done["finish"], "length")
-        self.assertEqual(done["completion_tokens"], 3 + 256)
-        self.assertIn("repeated one token ('!') 256 times", log)
+    def test_spill_in_metrics(self):
+        from serve.service import spill_of
+        info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 2751463424}
+        self.assertEqual(spill_of(info), {"experts": 320, "total": 15360, "bytes": 2751463424})
+        self.assertEqual(info, {"expert_slots": 9})                 # the raw words leave the engine block
+        self.assertIsNone(spill_of({"spill_experts": 0, "spill_total": 15360, "spill_bytes": 0}))
+        self.assertIsNone(spill_of({}))                              # an engine that reports no spill
 
-    def test_short_runs_and_off(self):
-        done, _ = self.run_reply("=" * 255 + " fine")
-        self.assertEqual(done["finish"], "stop")
-        done, log = self.run_reply("!" * 1000, limit=0)
-        self.assertEqual((done["finish"], done["completion_tokens"]), ("stop", 1001))
-        self.assertNotIn("repeated one token", log)
-        done, _ = self.run_reply("ab" * 400, limit=8)       # alternating tokens are not one run
-        self.assertEqual(done["finish"], "stop")
+
+class RepeatedToken(unittest.TestCase):
+    """A reply that repeats one token is served as the model writes it: "length" only at max_tokens."""
+
+    def run_reply(self, script, max_new):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        events, done = [], None
+        with contextlib.redirect_stdout(io.StringIO()):
+            for kind, x in svc.run(tok.encode("hi"), False, None, max_new, {}, threading.Event()):
+                if kind == "event":
+                    events.append(x)
+                elif kind == "done":
+                    done = x
+        return done, "".join(ev.text or "" for ev in events if ev.kind == "content")
+
+    def test_a_long_run_ends_where_the_model_ends_it(self):
+        done, text = self.run_reply("ok " + "0" * 1000 + " fine", 3000)
+        self.assertEqual((done["finish"], done["completion_tokens"]), ("stop", 3 + 1000 + 5 + 1))
+        self.assertEqual(text, "ok " + "0" * 1000 + " fine")
+
+    def test_length_is_max_tokens(self):
+        done, text = self.run_reply("0" * 3000, 1000)
+        self.assertEqual((done["finish"], done["completion_tokens"]), ("length", 1000))
+        self.assertEqual(text, "0" * 1000)
 
 
 class DraftHeadHint(unittest.TestCase):
@@ -1529,6 +1640,52 @@ class StartFailureLog(unittest.TestCase):
         self.assertIsNone(engine_error("basalt error: "))
         self.assertIsNone(engine_error("basalt warning: x"))
 
+    def test_route_warnings_reach_the_start_output(self):
+        from serve.engine.progress import engine_warning
+        self.assertEqual(
+            engine_warning("basalt: warning: --route-tail-skip 9 drops low-ranked missed experts"),
+            "--route-tail-skip 9 drops low-ranked missed experts")
+
+    def test_route_prior_warning_reaches_the_start_output(self):
+        from serve.engine.progress import engine_warning
+        self.assertEqual(
+            engine_warning("basalt: warning: --route-prior 0.5 changes expert routing"),
+            "--route-prior 0.5 changes expert routing")
+
+    def test_marked_lines_of_any_area(self):
+        from serve.engine.progress import engine_error, engine_ram_floor, engine_warning, start_errors
+        self.assertEqual(engine_error("basalt generate: error: the weight arena failed"), "the weight arena failed")
+        self.assertEqual(engine_error("basalt: error: dec_moe_vram: formats 1 / 2"), "dec_moe_vram: formats 1 / 2")
+        self.assertIsNone(engine_error("basalt generate: warning: x"))
+        self.assertIsNone(engine_error("basalt generate: no error here, nothing failed"))
+        self.assertIsNone(engine_error("CUDA error: out of memory"))
+        self.assertEqual(engine_warning("basalt serve: warning: model 60.0 GiB"), "model 60.0 GiB")
+        self.assertEqual(engine_warning("basalt warning: older form"), "older form")
+        self.assertIsNone(engine_warning("basalt generate: WARNING: not a marker"))
+        self.assertIsNone(engine_warning("basalt serve: warning: "))
+        self.assertEqual(engine_ram_floor("basalt generate: RAM floor 4.0 GiB"), "4.0 GiB")
+        self.assertIsNone(engine_ram_floor("basalt serve: RAM floor 4.0 GiB"))
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("basalt generate: error: an earlier start\n", encoding="utf-8")
+            off = log.stat().st_size
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("basalt generate: GPU 0\nbasalt generate: warning: slow\nbasalt generate: error: first\n"
+                        "basalt serve: error: second\nbasalt serve: no error\n")
+            self.assertEqual(start_errors(str(log), off), ["first", "second"])
+            from serve.engine.progress import start_last_line
+            self.assertEqual(start_last_line(str(log), off), "no error")
+
+    def test_the_draft_head_hint_reads_marked_lines(self):
+        d = tempfile.mkdtemp()
+        p = Path(d) / "engine.log"
+        p.write_text("basalt mtp: warning: the draft head over 106299 tokens needs 348 MiB of VRAM and 120 MiB is free.\n"
+                     "basalt mtp: hint: free VRAM (...)\n"
+                     "basalt serve: error: mtp: the draft head does not fit\n", encoding="utf-8")
+        h = start_failure_hint(str(p), 0)
+        self.assertIn("348 MiB", h)
+        self.assertIn("free VRAM", h)
+
 
 class Tty(io.StringIO):
     def isatty(self):
@@ -1570,8 +1727,8 @@ class LoadProgress(unittest.TestCase):
         bars.finish()
         lines = out.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("[server] loaded 100.0 GiB in "))
-        self.assertTrue(lines[0].endswith("(system ram 100.0 GiB)"))
+        self.assertTrue(lines[0].startswith("[server] loaded   100.0GiB "))
+        self.assertTrue(lines[0].endswith("ram=100.0GiB"))
 
     def test_phases_add_up_to_one_result(self):
         from serve.engine.progress import LoadBars
@@ -1585,8 +1742,8 @@ class LoadProgress(unittest.TestCase):
         bars.update("cuda1", 2 << 30, 2 << 30, copy=True)
         bars.finish()
         line, = out.getvalue().splitlines()
-        self.assertTrue(line.startswith("[server] loaded 5.0 GiB in "))
-        self.assertTrue(line.endswith("(cuda2 5.0 GiB; cuda3 copy 2.0 GiB)"))
+        self.assertTrue(line.startswith("[server] loaded   5.0GiB "))
+        self.assertTrue(line.endswith("cuda2=5.0GiB cuda3-copy=2.0GiB"))
 
     def test_unfinished_start_is_not_reported(self):
         from serve.engine.progress import LoadBars
@@ -1632,6 +1789,91 @@ class LoadProgress(unittest.TestCase):
         bars.update("ram", 0, 2 << 30)
         self.assertEqual([r.split(" [")[0].split()[-1] for r in bars.lines()], ["cuda2", "cuda3", "ram"])
 
+    def test_the_ngram_table_lock_is_its_own_row_outside_the_total(self):
+        from serve.engine.progress import LoadBars, load_progress
+        self.assertEqual(load_progress("basalt load: ngram 1073741824 3221225472"), ("ngram", 1 << 30, 3 << 30, False))
+        out = Tty()
+        bars = LoadBars(out, gpus=[2, 3])
+        bars.set_total(2 << 30)
+        bars.set_plan("cuda0", 2 << 30)
+        bars.update("cuda0", 2 << 30, 2 << 30)
+        bars.update("ngram", 1 << 30, 3 << 30)                          # no plan line: the total is the plan
+        rows = [r.split("\x1b[2K")[-1] for r in out.getvalue().splitlines()[-2:]]
+        self.assertEqual(rows[0], "[server] loading weights into cuda2".ljust(49) + " [" + "=" * 24 + "]   2.0/2.0 GiB")
+        self.assertEqual(rows[1], "[server] loading the n-gram table into system ram [" + "=" * 8 + ">" + " " * 15 + "]   1.0/3.0 GiB")
+        bars.update("ngram", 3 << 30, 3 << 30)
+        bars.finish()
+        self.assertIn("[server] loaded   2.0GiB ", out.getvalue())     # the table is not part of the loaded bytes
+        self.assertIn("cuda2=2.0GiB", out.getvalue())
+
+    @staticmethod
+    def _screen(raw: str) -> list[str]:
+        """What a terminal shows after `raw`: cursor-up and erase-line moves applied to the written lines."""
+        rows, r = [""], 0
+        for part in re.split(r"(\x1b\[1A|\x1b\[2K|\n)", raw):
+            if part == "\x1b[1A":
+                r = max(0, r - 1)
+            elif part == "\x1b[2K":
+                rows[r] = ""
+            elif part == "\n":
+                r += 1
+                rows += [""] * (r + 1 - len(rows))
+            else:
+                rows[r] += part
+        return [x for x in rows if x]
+
+    def _ple_ram_start(self, out, foreign):
+        """The line sequence of a start with the n-gram table in RAM: the table rows come while cuda0 is loading."""
+        from serve.engine import progress
+        from serve.engine.progress import LoadBars
+        G = 1 << 30
+        bars = progress._active = LoadBars(out, gpus=[0, 1])
+        try:
+            bars.set_total(40 * G)
+            bars.set_plan("cuda0", 30 * G)
+            bars.set_plan("ram", 10 * G)
+            for k in range(1, 6):
+                bars.update("cuda0", 5 * G * k, 30 * G)
+            for k in range(0, 4):
+                bars.update("ngram", 18 * G * k // 3 * 1, 18 * G)
+                bars.update("cuda0", (25 + k) * G, 30 * G)
+            bars.update("cuda0", 30 * G, 30 * G)
+            bars.update("ram", 10 * G, 10 * G)
+            bars.update("ngram", 18 * G, 18 * G)
+            if foreign:
+                progress.server_line("[server] auto flags: spec 7")
+            bars.finish()
+        finally:
+            progress._active = None
+
+    def test_no_live_row_is_left_after_the_loaded_line(self):
+        for foreign in (False, True):
+            out = Tty()
+            self._ple_ram_start(out, foreign)
+            shown = self._screen(out.getvalue())
+            self.assertEqual(len([x for x in shown if "loading" in x]), 0, shown)
+            self.assertTrue(shown[0].startswith("[server] auto ") if foreign else shown[0].startswith("[server] loaded"), shown)
+            self.assertTrue(any(x.startswith("[server] loaded") for x in shown), shown)
+
+    def test_the_ngram_row_is_drawn_while_the_table_loads(self):
+        out = Tty()
+        from serve.engine.progress import LoadBars
+        bars = LoadBars(out)
+        bars.set_plan("cuda0", 4 << 30)
+        bars.update("cuda0", 3 << 30, 4 << 30)
+        bars.update("ngram", 1 << 30, 3 << 30)
+        shown = self._screen(out.getvalue())
+        self.assertEqual([x.split(" [")[0].rstrip() for x in shown],
+                         ["[server] loading weights into cuda0", "[server] loading the n-gram table into system ram"])
+
+    def test_off_a_terminal_only_the_result_line_prints(self):
+        out = io.StringIO()
+        self._ple_ram_start(out, True)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[0].startswith("[server] auto ") and lines[1].startswith("[server] loaded   40.0GiB"))
+        self.assertNotIn("\x1b", out.getvalue())
+
     def test_kv_is_a_line_after_the_result_and_not_a_load(self):
         from serve.engine.progress import LoadBars, load_kv, load_progress
         self.assertEqual(load_kv("basalt load: kv cuda0 4509715660 262144"), ("cuda0", 4509715660, 262144, "", 4509715660))
@@ -1648,8 +1890,8 @@ class LoadProgress(unittest.TestCase):
         bars.update("cuda0", 2 << 30, 2 << 30)
         bars.finish()
         first, second = out.getvalue().splitlines()
-        self.assertTrue(first.startswith("[server] loaded 2.0 GiB in "))   # the allocation is not in the total
-        self.assertEqual(second, "[server] kv cache: 4.0 GiB on cuda2, 262144 tokens")
+        self.assertTrue(first.startswith("[server] loaded   2.0GiB "))   # the allocation is not in the total
+        self.assertEqual(second, "[server] kv       4.0GiB cuda2 tokens=262144")
 
     def test_kv_line_sums_solo_slots_and_draft_per_device(self):
         from serve.engine.progress import LoadBars
@@ -1660,19 +1902,19 @@ class LoadProgress(unittest.TestCase):
         bars.set_kv("cuda0", 1 << 29, 262144, "draft")
         bars.set_kv("cuda1", 1 << 30, 1000, "slot")
         self.assertEqual(bars.kv_lines(), [
-            "[server] kv cache: 12.5 GiB on cuda2 (solo 262144 tokens + 2 slots x 262144 tokens + draft K/V 0.5 GiB)",
-            "[server] kv cache: 1.0 GiB on cuda3 (1 slot x 1000 tokens)"])
+            "[server] kv       12.5GiB cuda2 solo=262144 slots=2x262144 draft=0.5GiB",
+            "[server] kv       1.0GiB cuda3 slots=1x1000"])
 
     def test_an_elastic_kv_line_reads_backed_over_most(self):
         from serve.engine.progress import LoadBars, load_kv
         bars = LoadBars(io.StringIO(), gpus=[2, 3])
         bars.set_kv(*load_kv("basalt load: kv cuda0 536870912 262144 4294967296"))
         bars.set_kv(*load_kv("basalt load: kv draft cuda0 107374182 262144 429496729"))
-        self.assertEqual(bars.kv_lines(), ["[server] kv cache: 0.6 / 4.4 GiB on cuda2 (elastic)"])
+        self.assertEqual(bars.kv_lines(), ["[server] kv       0.6/4.4GiB cuda2 elastic"])
         slots = LoadBars(io.StringIO())
         slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
         slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
-        self.assertEqual(slots.kv_lines(), ["[server] kv cache: 1.0 / 8.0 GiB on cuda0 (elastic, 2 slots)"])
+        self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/8.0GiB cuda0 elastic slots=2"])
 
     def test_a_target_planned_empty_shows_nothing(self):
         from serve.engine.progress import LoadBars
@@ -1693,7 +1935,7 @@ class LoadProgress(unittest.TestCase):
         bars.update("cuda0", 4 << 30, 4 << 30)
         bars.set_total(4 << 30)                                         # the engine left 2 GiB on the file
         bars.finish()
-        self.assertTrue(out.getvalue().startswith("[server] loaded 4.0 GiB in "))
+        self.assertTrue(out.getvalue().startswith("[server] loaded   4.0GiB "))
 
     def test_names_follow_the_picked_cards(self):
         from serve.engine.progress import LoadBars
@@ -1719,8 +1961,8 @@ class LoadProgress(unittest.TestCase):
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], "[server] warning: model 1.0 GiB, free VRAM + RAM 0.5 GiB: slow")
         self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("[server] loaded 0.0 GiB in "))
-        self.assertTrue(lines[1].endswith("(cuda0 0.0 GiB, system ram 0.0 GiB; cuda1 copy 0.0 GiB)"))
+        self.assertTrue(lines[1].startswith("[server] loaded   0.0GiB "))
+        self.assertTrue(lines[1].endswith("cuda0=0.0GiB ram=0.0GiB cuda1-copy=0.0GiB"))
 
     def test_narrator_shows_the_ram_floor_line(self):
         from serve.engine.progress import engine_ram_floor, narrate_start
@@ -1738,7 +1980,7 @@ class LoadProgress(unittest.TestCase):
             time.sleep(0.6)
             done.set()
             t.join(5)
-        self.assertEqual(out.getvalue().splitlines()[0], "[server] RAM floor: " + text)
+        self.assertEqual(out.getvalue().splitlines()[0], "[server] ram      floor " + text)
 
     def test_an_older_engine_without_a_total_counts_bytes(self):
         from serve.engine.progress import narrate_start
@@ -1780,12 +2022,12 @@ class CancelledRead(unittest.TestCase):
             "DONE 0 20 400.0 0.0 cancel 0 0 0 0 0 0 0 0.0 8",      # stopped after 8 prompt tokens
             "DONE 4 20 40.0 30.0 stop 0 0 0 0 0 0 0 0.0 20",
             "DONE 0 20 400.0 0.0 cancel 0 0 0"])                   # an older engine: no read count
-        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
             for _ in range(3):
-                body = json.dumps({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]})
+                body = json.dumps({"model": "basalt", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]})
                 with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body.encode(),
                                                                    headers={"Content-Type": "application/json"}),
                                             timeout=30) as r:
@@ -1810,7 +2052,7 @@ class LiveRate(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
         self.engine = MockEngine(self.tok, "x" * self.TOKENS, max_context=CTX, delay_s=self.PACE_S)
-        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -1821,6 +2063,117 @@ class LiveRate(unittest.TestCase):
     def metrics(self):
         with urllib.request.urlopen(self.base + "/metrics", timeout=10) as r:
             return json.loads(r.read())
+
+    def test_the_reading_line_shows_the_average_speed(self):
+        from types import SimpleNamespace
+        st = {"started": time.time() - 10, "first_token": None, "prompt_tokens": 3905}
+        for eng, want in ((SimpleNamespace(progress=(2048, 3905), prefill_tok_s_mean=410.2),
+                           "[server] s1 read  pp=2048/3905 410t/s 10s"),
+                          (SimpleNamespace(progress=(2048, 3905), prefill_tok_s_mean=None),
+                           "[server] s1 read  pp=2048/3905 10s"),
+                          (SimpleNamespace(progress=None, prefill_tok_s_mean=410.2),
+                           "[server] s1 read  pp=3905 10s")):
+            self.svc.engine = eng
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.svc._progress(0, st=st)
+            self.assertIn(want, out.getvalue())
+
+    def test_done_line_formats(self):
+        from serve.service import done_line, request_timings
+        last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
+                "drafts_offered": 100, "drafts_accepted": 65}
+        tm = request_timings(3838, 412, last)
+        # 138 newly read tokens: the time, no rate; drafts give acc and dl
+        self.assertEqual(done_line(0, 3838, 412, "stop", False, tm, 1.3, 40.0, 2.9, 0.897, 0.393),
+                         "[server] s1 done  pp=3838/3700c 1.2s  tg=412 48.1t/s acc=65% dl=2.9  ttft=1.3s  "
+                         "end=stop  hit=89.7%  pcie=39.3%")
+        # 512 or more newly read tokens: the read rate, and no cache
+        tm = request_timings(2000, 5, {"prompt_ms": 4000.0, "decode_ms": 500.0, "generated": 5})
+        self.assertEqual(done_line(2, 2000, 5, "length", False, tm, 4.1, 9.0),
+                         "[server] s3 done  pp=2000/0c 4.0s 500t/s  tg=5 10.0t/s  ttft=4.1s  end=length")
+        tm = request_timings(512, 5, {"prompt_ms": 1000.0, "decode_ms": 500.0, "generated": 5})
+        self.assertIn(" 1.0s 512t/s", done_line(0, 512, 5, "stop", False, tm, 1.0, 9.0))
+        tm = request_timings(511, 5, {"prompt_ms": 1000.0, "decode_ms": 500.0, "generated": 5})
+        self.assertIn("pp=511/0c 1.0s  ", done_line(0, 511, 5, "stop", False, tm, 1.0, 9.0))
+        # no drafting: no acc, no dl; a cancel
+        tm = request_timings(3839, 10, {"prompt_ms": 30.0, "decode_ms": 200.0, "generated": 10, "reused": 3838})
+        self.assertEqual(done_line(0, 3839, 10, "cancel", True, tm, 0.2, 50.0, 3.0),
+                         "[server] s1 done  pp=3839/3838c 0.0s  tg=10 50.0t/s  ttft=0.2s  end=cancelled")
+        # no engine clock: the wall rate from 16 tokens, no prompt timing
+        self.assertEqual(done_line(0, 100, 0, "stop", False, None, None, 0.0),
+                         "[server] s1 done  pp=100/0c  tg=0  end=stop")
+        self.assertEqual(done_line(None, 100, 7, "error", False, None, 0.5, 21.0),
+                         "[server] s? done  pp=100/0c  tg=7  ttft=0.5s  end=error")
+        self.assertIn("tg=20 21.0t/s", done_line(0, 100, 20, "stop", False, None, 0.5, 21.0))
+
+    def live(self, rows, now):
+        """The live line for requests given as (slot, generated, max, started-ago, windows, window tokens)."""
+        from types import SimpleNamespace
+        self.svc.engine = SimpleNamespace(batch=4)
+        self.svc.live_reqs = {}
+        for i, (slot, n, mx, ago, w, wt) in enumerate(rows):
+            st = {"busy": True, "slot": slot, "generated": n, "max_tokens": mx, "started": now - ago - 1,
+                  "first_token": now - ago, "windows": w, "window_tokens": wt}
+            self.svc.live_reqs[i] = (st, [])
+        return self.svc.live_line(now)
+
+    def test_live_line_lists_every_generating_slot(self):
+        now = time.time()
+        self.assertEqual(self.live([(0, 454, 2048, 4.0, 150, 454)], now),
+                         "[server] live | s1 tg=454/2048 113.5t/s | total 114t/s")
+        line = self.live([(0, 400, 2048, 4.0, 100, 400), (1, 300, 1024, 3.0, 0, 0), (2, 100, 512, 2.0, 50, 100),
+                          (3, 0, 512, 1.0, 0, 0)], now)
+        self.assertEqual(line, "[server] live | s1 tg=400/2048 100.0t/s | s2 tg=300/1024 100.0t/s | "
+                               "s3 tg=100/512 50.0t/s | s4 tg=0/512 0.0t/s | total 250t/s")
+        self.assertIsNone(self.live([], now))
+        # just after the first token: no rate
+        self.assertEqual(self.live([(0, 1, 100, 0.1, 1, 1)], now), "[server] live | s1 tg=1/100 | total 0t/s")
+        self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
+
+    def test_the_engine_counts_windows_per_thread(self):
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng._reset_windows()
+        eng._count_window(3)
+        eng._count_window(2)
+        seen = []
+        t = threading.Thread(target=lambda: seen.append(eng.window_stats()))
+        t.start()
+        t.join()
+        self.assertEqual((eng.window_stats(), seen), ((2, 5), [(0, 0)]))
+
+    def test_a_request_still_reading_has_no_live_entry(self):
+        now = time.time()
+        self.live([(0, 400, 2048, 4.0, 0, 0)], now)
+        self.svc.live_reqs[9] = ({"busy": True, "slot": 1, "generated": 0, "max_tokens": 9, "started": now - 3,
+                                 "first_token": None}, [])
+        self.assertNotIn("s2", self.svc.live_line(now))
+
+    def test_the_live_line_prints_at_most_every_two_seconds(self):
+        now = time.time()
+        self.live([(0, 10, 100, 1.0, 0, 0)], now)
+        st = self.svc.live_reqs[0][0]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.svc._progress(0, st=st)
+            self.svc._progress(0, st=st)
+            self.svc.live_at -= 2.1
+            self.svc._progress(0, st=st)
+        self.assertEqual(out.getvalue().count("[server] live |"), 2)
+
+    def test_live_progress_lines(self):
+        from types import SimpleNamespace
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng.progress, eng.prefill_tok_s_mean = None, None
+        eng._note_live("PL 1600 3838 3900 410.3")
+        self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((1600, 3838), 410.3))
+        eng._note_live("PL garbage")
+        self.assertEqual(eng.progress, (1600, 3838))
+        st = {"started": time.time() - 6, "first_token": None, "prompt_tokens": 3838}
+        self.svc.engine = SimpleNamespace(progress=eng.progress, prefill_tok_s_mean=eng.prefill_tok_s_mean)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.svc._progress(time.time() - 2, st=st) > 0, True)
+            self.svc._progress(time.time() - 6, st=st)
+        self.assertEqual(out.getvalue().count(" read  pp="), 1)   # 2 s since the last line: too soon
+        self.assertIn("[server] s1 read  pp=1600/3838 410t/s 6s", out.getvalue())
 
     def test_prefill_rate_excludes_cached_tokens(self):
         import io
@@ -1867,7 +2220,7 @@ class LiveRate(unittest.TestCase):
                     live_samples.append((live["generated"], live["tok_s"]))
                 time.sleep(0.01)
 
-        body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "temperature": 0,
+        body = json.dumps({"model": "basalt", "max_tokens": self.TOKENS, "temperature": 0,
                            "messages": [{"role": "user", "content": "hi"}]}).encode()
         watcher = threading.Thread(target=poll, daemon=True)
         watcher.start()
@@ -1901,11 +2254,11 @@ class LiveRate(unittest.TestCase):
 
         tok = ByteTokenizer()
         svc = Service(HalfDead(tok, "x" * self.TOKENS, max_context=CTX), tok,
-                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "stream": True,
+            body = json.dumps({"model": "basalt", "max_tokens": self.TOKENS, "stream": True,
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
             with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body,
                                                                headers={"Content-Type": "application/json"}),
@@ -1928,7 +2281,7 @@ class OwnPage(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.svc = Service(RecordingEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
-                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -1994,7 +2347,7 @@ class WebApp(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.svc = Service(RecordingEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
-                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -2030,7 +2383,7 @@ class WebApp(unittest.TestCase):
                 self.assertEqual(self.get(path)[0], 404)
 
     def test_metrics(self):
-        data = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}).encode()
+        data = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}).encode()
         urllib.request.urlopen(urllib.request.Request(self.base + "/v1/chat/completions", data=data,
                                                       headers={"Content-Type": "application/json"}), timeout=10).read()
         code, ctype, body = self.get("/metrics")
@@ -2116,7 +2469,7 @@ class WebApp(unittest.TestCase):
             for path in ("/models", "/v1/models"):
                 code, _, body = self.get(path)
                 self.assertEqual(code, 200)
-                self.assertEqual(json.loads(body)["data"], [])
+                self.assertEqual(json.loads(body)["data"][0]["status"]["value"], "unloaded")
             self.assertEqual(self.get("/props")[0], 503)
             self.assertEqual(json.loads(self.get("/slots")[2]), [])
         finally:
@@ -2154,7 +2507,7 @@ class UsageAndStatus(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = ClockedEngine(tok, "</think>\n\nok", max_context=CTX)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -2170,7 +2523,7 @@ class UsageAndStatus(unittest.TestCase):
             return r.status, r.read()
 
     def chat(self, path, stream=False):
-        body = {"model": "x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+        body = {"model": "basalt", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
         status, raw = self.request(path, body)
         self.assertEqual(status, 200)
         if not stream:
@@ -2215,7 +2568,7 @@ class UsageAndStatus(unittest.TestCase):
 
     def test_sse_is_not_buffered_by_proxies(self):
         req = urllib.request.Request(self.base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
-                                     data=json.dumps({"model": "m", "stream": True,
+                                     data=json.dumps({"model": "basalt", "stream": True,
                                                       "messages": [{"role": "user", "content": "hi"}]}).encode())
         with urllib.request.urlopen(req, timeout=30) as r:
             self.assertEqual(r.headers.get("X-Accel-Buffering"), "no")
@@ -2264,15 +2617,24 @@ class UsageAndStatus(unittest.TestCase):
         self.assertGreaterEqual(s["activity"]["requests"], 1)
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
+        self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
+
+    def test_v1_status_elastic_kv_ceiling(self):
+        """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""
+        self.assertFalse(hasattr(self.engine, "info"))                    # the mock reports no facts
+        self.addCleanup(delattr, self.engine, "info")
+        for cells in (180224, 179968):
+            self.engine.info = {"elastic_kv_ceiling": cells}
+            self.assertEqual(json.loads(self.request("/v1/status")[1])["context"]["elastic_kv_ceiling"], cells)
 
     def test_no_clock(self):
         """An engine without a clock (MockEngine): no timings, nothing cached."""
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "</think>\n\nok", max_context=CTX), tok,
-                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         try:
-            data = json.dumps({"model": "x", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}).encode()
+            data = json.dumps({"model": "basalt", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}).encode()
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions", data=data,
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -2321,7 +2683,7 @@ class SharingTheGpu(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
-        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -2340,7 +2702,7 @@ class SharingTheGpu(unittest.TestCase):
                 return e.code, json.loads(e.read())
 
     def chat(self):
-        return self.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        return self.req("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}]})
 
     def test_unload_then_the_next_request_loads(self):
         self.assertEqual(self.req("/unload", {}), (200, {"status": "unloaded"}))
@@ -2477,7 +2839,7 @@ class ThinkingBudget(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
         self.engine = ThinkingEngine(self.tok)
-        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -2497,7 +2859,7 @@ class ThinkingBudget(unittest.TestCase):
                 return e.code, json.loads(e.read())
 
     def openai(self, **extra):
-        return self.post("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "2+2?"}],
+        return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
                                                   "max_tokens": 400, **extra})
 
     def test_off_by_default(self):
@@ -2518,19 +2880,57 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["timings"]["prompt_n"] + b["timings"]["cache_n"], b["usage"]["prompt_tokens"])
 
     def test_the_budget_wraps_up_the_thinking(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service import REASONING_CLOSE
         code, b = self.openai(reasoning_budget_tokens=20)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        wrap = REASONING_WRAP_UP.split("</think>")[0]
+        wrap = REASONING_CLOSE.split("</think>")[0]
         self.assertEqual(msg["reasoning_content"], ThinkingEngine.THOUGHT[:20] + wrap)
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
         first, second = self.engine.prompts
-        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
         self.assertEqual(second, first + self.tok.encode(ThinkingEngine.THOUGHT[:20]) + extra)   # a prefix + more
         self.assertEqual(b["usage"]["completion_tokens"], 20 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
         self.assertEqual(b["usage"]["prompt_tokens"], len(first))
+
+    def test_a_token_repeated_in_the_thinking_ends_it(self):
+        """256 of one token in a row inside the thinking: the thinking is ended and the model answers."""
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = "Let me see. " + "0" * 400
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "Let me see. " + "0" * 256 + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        first, second = self.engine.prompts
+        extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+        self.assertEqual(second, first + self.tok.encode("Let me see. " + "0" * 256) + extra)
+
+    def test_a_shorter_run_in_the_thinking_and_any_run_in_the_answer_stay(self):
+        self.engine.THOUGHT = "Let me see. " + "0" * 255 + "1" + "0" * 255
+        self.engine.ANSWER = "0" * 600
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, "0" * 600))
+        self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_the_loop_safeguard_can_be_turned_off(self):
+        self.svc.thinking_loop_tokens = 0
+        self.engine.THOUGHT = "Let me see. " + "0" * 400
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_a_looped_thinking_that_fills_the_cap_is_length(self):
+        """No room left after the end of the thinking: finish_reason stays "length"."""
+        self.engine.THOUGHT = "0" * 400
+        code, b = self.openai(max_tokens=260)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["finish_reason"], "length")
 
     def test_a_turn_ended_while_thinking_is_closed_and_answered(self):
         from serve.service import REASONING_CLOSE
@@ -2552,18 +2952,159 @@ class ThinkingBudget(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual((msg["content"], b["choices"][0]["finish_reason"]), ("The ", "stop"))
 
+    def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
+        """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
+        code, b = self.openai(max_tokens=1024)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+
+    def test_answer_room_cuts_a_budget_at_or_near_max_tokens(self):
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+
+    def test_answer_room_off_and_below_its_cap(self):
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.svc.answer_room = False                                   # --no-answer-room: thinks it all out
+        code, b = self.openai(max_tokens=1024)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.svc.answer_room = True                                    # below max_tokens 1024: left as it was
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT
+        code, b = self.openai(max_tokens=400)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 2)                  # one pass each, no wrap-up
+
+    def test_answer_room_preserves_explicit_opt_outs_and_budget_precedence(self):
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.svc.reasoning_budget_tokens = 20
+        for fields in ({"reasoning_budget_tokens": 0, "thinking_budget_tokens": 10},
+                       {"thinking_budget_tokens": 0, "thinking": {"budget_tokens": 10}},
+                       {"thinking": {"budget_tokens": 0}}):
+            with self.subTest(fields=fields):
+                code, b = self.openai(max_tokens=1024, **fields)
+                self.assertEqual(code, 200, b)
+                self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+
+    def test_answer_room_keeps_smaller_budgets_and_clamps_server_defaults(self):
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
+                                          (100, {}, 100), (1000, {}, 512),
+                                          (1000, {"reasoning_budget_tokens": 100}, 100)):
+            with self.subTest(default=default, fields=fields):
+                self.svc.reasoning_budget_tokens = default
+                code, b = self.openai(max_tokens=1024, **fields)
+                self.assertEqual(code, 200, b)
+                self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
+                                 self.engine.THOUGHT[:expected] + REASONING_CLOSE.split("</think>")[0])
+                self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+                self.assertLessEqual(b["usage"]["completion_tokens"], 1024)
+
+    def test_answer_room_uses_the_engine_clipped_cap(self):
+        from serve.prompt import PromptText
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self.engine.takes_text = True
+        original = self.engine.generate
+
+        effective_cap = 1024
+
+        def clipped(ids, max_new, sampling, cancel, embeddings=None):
+            if isinstance(ids, PromptText):
+                yield None                              # waiting for the engine's prompt count
+                ids.set_counted(len(ids.ids()), effective_cap)
+                max_new = effective_cap
+                yield None                              # the PT heartbeat
+                ids = ids.ids()
+            yield from original(ids, max_new, sampling, cancel, embeddings)
+
+        self.engine.generate = clipped
+        code, b = self.openai(max_tokens=8192)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
+                         self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertLessEqual(b["usage"]["completion_tokens"], 1024)
+        effective_cap = 400
+        code, b = self.openai(max_tokens=8192)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT[:400])
+        self.assertEqual(b["choices"][0]["finish_reason"], "length")
+
+    def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
+        from serve.service import REASONING_CLOSE
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        code, b = self.openai(max_tokens=8192)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
+                         self.engine.THOUGHT[:6144] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+        self.assertEqual(b["usage"]["completion_tokens"], 6144 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
+
+    def test_answer_room_on_both_apis_streaming_and_nonstreaming(self):
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        for path in ("/v1/messages", "/v1/chat/completions"):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    code, b = self.post(path, {"model": self.svc.model, "max_tokens": 1024, "stream": stream,
+                                              "messages": [{"role": "user", "content": "2+2?"}]})
+                    self.assertEqual(code, 200, b)
+                    if stream:
+                        events = [json.loads(line[6:]) for line in b.splitlines()
+                                  if line.startswith("data: {")]
+                        if path == "/v1/messages":
+                            answer = "".join(e["delta"].get("text", "") for e in events
+                                             if e["type"] == "content_block_delta")
+                        else:
+                            answer = "".join(e["choices"][0].get("delta", {}).get("content", "")
+                                             for e in events if e.get("choices"))
+                    elif path == "/v1/messages":
+                        answer = "".join(e.get("text", "") for e in b["content"] if e["type"] == "text")
+                    else:
+                        answer = b["choices"][0]["message"]["content"]
+                    self.assertEqual(answer, ThinkingEngine.ANSWER)
+
+    def test_answer_room_does_not_enable_thinking(self):
+        self.engine.THOUGHT = ""
+        code, b = self.openai(max_tokens=1024, reasoning_effort="none")
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+
     def test_anthropic_stream(self):
-        from serve.service import REASONING_WRAP_UP
-        code, raw = self.post("/v1/messages", {"model": "m", "max_tokens": 400, "stream": True,
+        from serve.service import REASONING_CLOSE
+        code, raw = self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "stream": True,
                                                "reasoning_budget_tokens": 30,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
         self.assertEqual(code, 200)
         evs = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
         thinking = "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
         text = "".join(e["delta"].get("text", "") for e in evs if e["type"] == "content_block_delta")
-        self.assertEqual(thinking, ThinkingEngine.THOUGHT[:30] + REASONING_WRAP_UP.split("</think>")[0])
+        self.assertEqual(thinking, ThinkingEngine.THOUGHT[:30] + REASONING_CLOSE.split("</think>")[0])
         self.assertEqual(text, ThinkingEngine.ANSWER)
         self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
+
+    def test_thinking_budget_tokens_is_the_same_budget(self):
+        from serve.service import REASONING_CLOSE
+        wrap = REASONING_CLOSE.split("</think>")[0]
+        code, b = self.openai(thinking_budget_tokens=20)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT[:20] + wrap)
+        code, b = self.openai(reasoning_budget_tokens=10, thinking_budget_tokens=20)    # the existing key wins
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT[:10] + wrap)
 
     def test_a_budget_the_thinking_stays_under(self):
         code, b = self.openai(reasoning_budget_tokens=10_000)
@@ -2571,13 +3112,37 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)
 
     def test_the_config_default_and_a_request_that_turns_it_off(self):
-        self.svc.reasoning_budget_tokens = 20
+        self.svc.reasoning_budget_tokens = 20                          # what --reasoning-budget-tokens sets
         code, b = self.openai()
         self.assertEqual(len(self.engine.prompts), 2)
         self.assertTrue(b["choices"][0]["message"]["reasoning_content"].startswith(ThinkingEngine.THOUGHT[:20] + "\n"))
         code, b = self.openai(reasoning_budget_tokens=0)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 3)
+
+    def test_the_launch_default_applies_on_the_anthropic_path_too(self):
+        self.svc.reasoning_budget_tokens = 20
+        code, raw = self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "stream": True,
+                                                "messages": [{"role": "user", "content": "2+2?"}]})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.anthropic_thinking(raw).startswith(ThinkingEngine.THOUGHT[:20]), True)
+
+    def anthropic_thinking(self, raw):
+        evs = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        return "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
+
+    def test_anthropics_budget_tokens_is_the_same_budget(self):
+        from serve.service import REASONING_CLOSE
+        wrap = REASONING_CLOSE.split("</think>")[0]
+        body = {"model": "basalt", "max_tokens": 400, "stream": True,
+                "messages": [{"role": "user", "content": "2+2?"}]}
+        code, raw = self.post("/v1/messages", {**body, "thinking": {"type": "enabled", "budget_tokens": 30}})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.anthropic_thinking(raw), ThinkingEngine.THOUGHT[:30] + wrap)
+        # a budget the request spells out itself wins over Anthropic's
+        code, raw = self.post("/v1/messages", {**body, "reasoning_budget_tokens": 10,
+                                               "thinking": {"type": "enabled", "budget_tokens": 30}})
+        self.assertEqual(self.anthropic_thinking(raw), ThinkingEngine.THOUGHT[:10] + wrap)
 
     def test_without_thinking_there_is_nothing_to_limit(self):
         self.engine.THOUGHT = ""
@@ -2586,7 +3151,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)
 
     def test_no_room_left_to_answer(self):
-        code, b = self.openai(reasoning_budget_tokens=20, max_tokens=40)    # 20 thought + the wrap-up > 40
+        code, b = self.openai(reasoning_budget_tokens=20, max_tokens=22)    # 20 thought + the close > 22
         self.assertEqual(b["choices"][0]["finish_reason"], "length")
         self.assertEqual(len(self.engine.prompts), 1)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT[:20])
@@ -2655,7 +3220,7 @@ class StatusHandover(unittest.TestCase):
                 self.lock.release()
 
         svc = Service(Engine(tok, "</think>\n\n" + "y" * 40, max_context=CTX), tok,
-                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         svc.fifo = SlowRelease()
         ids = tok.encode("hi")
         first = svc.run(ids, True, None, 30, {}, threading.Event())
@@ -2789,12 +3354,12 @@ class RestartWindow(unittest.TestCase):
         tok = ByteTokenizer()
         eng = MockEngine(tok, "</think>\n\nok", max_context=0)
         eng.known_ctx, eng.starting = 4096, False
-        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
             req = urllib.request.Request(base + "/v1/chat/completions",
-                                         data=json.dumps({"model": "m", "max_tokens": 16,
+                                         data=json.dumps({"model": "basalt", "max_tokens": 16,
                                                           "messages": [{"role": "user", "content": "hi"}]}).encode(),
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -2805,13 +3370,13 @@ class RestartWindow(unittest.TestCase):
     def test_context_zero_is_503(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "</think>\n\nok", max_context=0), tok,
-                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            for path, body in (("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            for path, body in (("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
                                                          "max_tokens": 16}),
-                               ("/v1/messages", {"model": "m", "max_tokens": 16,
+                               ("/v1/messages", {"model": "basalt", "max_tokens": 16,
                                                  "messages": [{"role": "user", "content": "hi"}]})):
                 req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                              headers={"Content-Type": "application/json"})
@@ -2931,10 +3496,10 @@ class LostStep(unittest.TestCase):
                 eng = ProcessEngine("basalt", ["--mark", str(mark), "--mode", mode])
                 eng.silence_s = 0.5
                 tok = ByteTokenizer()
-                svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
                 httpd = serve(svc, port=0)
                 base = f"http://127.0.0.1:{httpd.server_address[1]}"
-                body = {"model": "m", "max_tokens": 2, "reasoning_effort": "none", "stream": stream,
+                body = {"model": "basalt", "max_tokens": 2, "reasoning_effort": "none", "stream": stream,
                         "messages": [{"role": "user", "content": "hi"}]}
                 try:
                     first = eng.proc

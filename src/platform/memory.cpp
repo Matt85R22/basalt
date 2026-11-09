@@ -7,13 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
-#include <malloc.h>   // _aligned_malloc, _aligned_free
+#include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
 #include <fcntl.h>
+#include <malloc.h>   // malloc_trim
 #include <linux/mman.h>   // MAP_HUGE_2MB
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,6 +23,7 @@
 #endif
 #include <cerrno>
 #include <cstring>
+#include "basalt/log.hpp"
 
 namespace basalt::platform {
 
@@ -42,7 +45,7 @@ void enable_privilege(LPCWSTR name) {
 }  // namespace
 #endif
 
-LockResult lock_resident(void* p, uint64_t bytes) {
+LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
 #if defined(_WIN32)
@@ -52,9 +55,8 @@ LockResult lock_resident(void* p, uint64_t bytes) {
     SIZE_T min_ws = 0, max_ws = 0;
     DWORD flags = 0;
     // Locked pages count against the minimum working set, so it has to grow by the region plus room for the rest of
-    // the process first. Both limits are soft, so raising the minimum reserves without pinning the process to it.
-    // A quota that cannot be raised is reported and the lock tried anyway: whatever the existing quota covers is
-    // still worth having.
+    // the process first: VirtualLock can lock no more pages than that minimum holds. A quota that cannot be raised
+    // is reported and the lock tried anyway: whatever the existing quota covers is still worth having.
     std::string quota_note;
     if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
         quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
@@ -62,13 +64,15 @@ LockResult lock_resident(void* p, uint64_t bytes) {
         const SIZE_T margin = (SIZE_T) 512 << 20;
         const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
         const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+        // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
+        // out. The maximum stays soft, so the process can still grow past it.
         if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+                                        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
             quota_note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
                          " MiB) failed (error " + std::to_string(GetLastError()) + ")";
     }
     // Chunked, because one call over the whole region loses everything past the first page that does not fit.
-    const uint64_t chunk = 1ull << 30;
+    const uint64_t chunk = progress ? 256ull << 20 : 1ull << 30;
     uint8_t* base = (uint8_t*) p;
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
@@ -81,6 +85,7 @@ LockResult lock_resident(void* p, uint64_t bytes) {
             return r;
         }
         r.locked_bytes = off + n;
+        if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
     const std::string locked = std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
@@ -88,9 +93,25 @@ LockResult lock_resident(void* p, uint64_t bytes) {
                                 : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 #else
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    if (!progress) {
+        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+        r.ok = true;
+        r.locked_bytes = bytes;
+        r.note = "mlock";
+        return r;
+    }
+    const uint64_t chunk = 256ull << 20;
+    for (uint64_t off = 0; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
+            r.note = "mlock failed (raise ulimit -l)";
+            r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            return r;
+        }
+        r.locked_bytes = off + n;
+        progress(r.locked_bytes);
+    }
     r.ok = true;
-    r.locked_bytes = bytes;
     r.note = "mlock";
     return r;
 #endif
@@ -136,12 +157,6 @@ uint64_t available_memory() {
     memory_status(avail, total);
     return avail;
 }
-
-uint64_t ram_margin() {
-    uint64_t avail = 0, total = 0;
-    memory_status(avail, total);
-    return std::max<uint64_t>(2ull << 30, total / 20);
-}
 #else
 namespace {
 // One "<key>: <n> kB" line of /proc/meminfo in bytes (0 when absent).
@@ -156,28 +171,22 @@ uint64_t meminfo_bytes(const char* key) {
 }  // namespace
 
 uint64_t available_memory() { return meminfo_bytes("MemAvailable"); }
-
-uint64_t ram_margin() {
-    return std::max<uint64_t>(2ull << 30, meminfo_bytes("MemTotal") / 20);
-}
 #endif
 
-uint64_t commit_headroom() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullAvailPageFile : 0;
-#else
-    return available_memory();
-#endif
-}
+namespace {
+std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
+}  // namespace
+
+uint64_t ram_reserve() { return g_ram_reserve.load(); }
+
+void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
 uint64_t ram_budget(bool* known) {
     const uint64_t avail = available_memory();
     if (known) *known = avail > 0;
     if (avail == 0) return UINT64_MAX;
-    const uint64_t margin = ram_margin();
-    return avail > margin ? avail - margin : 0;
+    const uint64_t reserve = ram_reserve();
+    return avail > reserve ? avail - reserve : 0;
 }
 
 namespace {
@@ -186,6 +195,26 @@ std::atomic<bool> g_watch_on{false};
 std::atomic<bool> g_resident_mode{false};
 std::atomic<uint64_t> g_resident_copy{0};
 }  // namespace
+
+std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve) {
+    const unsigned long long mib = (unsigned long long) (avail >> 20);
+    char buf[384];
+    if (!resident) {
+        std::snprintf(buf, sizeof buf, "basalt error: RAM ran out loading (%llu MiB free); use "
+                                       "--resident-experts or --mmap-experts", mib);
+    } else if (copy_bytes < (1ull << 30)) {
+        // a budget of 1 GiB or more would not shrink a copy this small, so it is not offered
+        std::snprintf(buf, sizeof buf, "basalt error: RAM ran out loading (%llu MiB free); the resident copy is only "
+                                       "%llu MiB, so something else is holding the memory (other programs, or file "
+                                       "pages read while loading)", mib, (unsigned long long) (copy_bytes >> 20));
+    } else {
+        // the copy shrunk by what the reserve is short of leaves the reserve free again
+        const uint64_t keep = copy_bytes - std::min(copy_bytes, reserve > avail ? reserve - avail : 0);
+        std::snprintf(buf, sizeof buf, "basalt error: RAM ran out loading (%llu MiB free); use --resident-budget-gib %llu",
+                      mib, (unsigned long long) std::max<uint64_t>(1, keep >> 30));
+    }
+    return buf;
+}
 
 void watch_resident_ram(bool resident, uint64_t copy_bytes) {
     g_resident_mode = resident;
@@ -199,18 +228,8 @@ void start_memory_watchdog(uint64_t floor_bytes) {
         while (!g_watch_stop.load()) {
             const uint64_t avail = available_memory();
             if (avail > 0 && avail < floor_bytes) {
-                const unsigned long long mib = (unsigned long long) (avail >> 20);
-                if (g_resident_mode.load()) {
-                    // the copy shrunk by what the margin is short of leaves the margin free again
-                    const uint64_t copy = g_resident_copy.load(), margin = ram_margin();
-                    const uint64_t keep = copy - std::min(copy, margin > avail ? margin - avail : 0);
-                    std::fprintf(stderr, "basalt error: RAM ran out loading (%llu MiB free); use "
-                                         "--resident-budget-gib %llu\n", mib, (unsigned long long) std::max<uint64_t>(1, keep >> 30));
-                } else {
-                    std::fprintf(stderr, "basalt error: RAM ran out loading (%llu MiB free); use "
-                                         "--resident-experts or --mmap-experts\n", mib);
-                }
-                std::fflush(stderr);
+                basalt::log::error("basalt", "%s", ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
+                                                                   ram_reserve()).c_str());
                 _exit(1);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -223,38 +242,215 @@ void stop_memory_watchdog() {
     g_watch_on = false;
 }
 
+MemoryStalls parse_memory_stalls(const std::string& text) {
+    MemoryStalls m;
+    bool some = false, full = false;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(at, nl - at);
+        at = nl + 1;
+        const size_t k = line.find("avg10=");
+        if (k == std::string::npos) continue;
+        const double v = std::strtod(line.c_str() + k + 6, nullptr);
+        if (line.compare(0, 5, "some ") == 0) { m.some = v; some = true; }
+        else if (line.compare(0, 5, "full ") == 0) { m.full = v; full = true; }
+    }
+    m.known = some && full;
+    return m;
+}
+
+MemoryStalls memory_stalls() {
+#if defined(_WIN32)
+    return {};
+#else
+    std::ifstream in("/proc/pressure/memory");
+    if (!in) return {};
+    std::string text, line;
+    while (std::getline(in, line)) text += line + "\n";
+    return parse_memory_stalls(text);
+#endif
+}
+
+std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
+                             uint64_t others, uint64_t own) {
+    const unsigned long long mib = (unsigned long long) (avail >> 20);
+    char head[256];
+    if (avail < hard)
+        std::snprintf(head, sizeof head, "RAM critical (%llu MiB free < %llu MiB hard floor): request stopped", mib,
+                      (unsigned long long) (hard >> 20));
+    else if (stalls.known)
+        std::snprintf(head, sizeof head, "RAM low (%llu MiB free < %llu MiB guard) and the system stalls on memory "
+                                         "(some %.0f%%, full %.0f%%): request stopped",
+                      mib, (unsigned long long) (floor >> 20), stalls.some, stalls.full);
+    else
+        std::snprintf(head, sizeof head, "RAM low (%llu MiB free < %llu MiB guard): request stopped", mib,
+                      (unsigned long long) (floor >> 20));
+    char tail[160] = "";
+    if (own > others)
+        std::snprintf(tail, sizeof tail, "; lower --resident-budget-gib");
+    else if (others >= (1ull << 20))
+        std::snprintf(tail, sizeof tail, "; other programs took %llu MiB since the engine was ready",
+                      (unsigned long long) (others >> 20));
+    return std::string(head) + tail;
+}
+
+void release_free_heap() {
+#if defined(_WIN32)
+    (void) _heapmin();
+#elif defined(__GLIBC__)
+    (void) malloc_trim(0);
+#endif
+}
+
 namespace {
 std::atomic<bool> g_guard_on{false};
-std::atomic<bool> g_guard_low{false};
-std::atomic<uint64_t> g_guard_avail{0};
+std::atomic<RamLevel> g_guard_level{RamLevel::Ok};
 std::atomic<uint64_t> g_guard_floor{0};
+std::atomic<uint64_t> g_guard_drops{0};
+std::atomic<bool> g_guard_paused{false};
+std::mutex g_guard_mu;   // the reading behind the level
+uint64_t g_guard_avail = 0;
+MemoryStalls g_guard_stalls;
+std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
+RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
+BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
+
+// Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
+void guard_judge(uint64_t avail) {
+    std::lock_guard<std::mutex> judge(g_judge_mu);
+    const uint64_t floor = g_guard_floor.load();
+    // the stall reading only matters below the floor
+    const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
+    const uint64_t below_ms = g_below.update(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+        ram_below_floor(avail, floor));
+    const RamLevel level = ram_level(avail, floor, kRamHardFloor, stalls, below_ms);
+    const RamLevel was = g_judged;
+    {
+        std::lock_guard<std::mutex> lock(g_guard_mu);
+        g_guard_avail = avail;
+        g_guard_stalls = stalls;
+    }
+    if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
+    g_guard_level = level;
+    const unsigned long long mib = (unsigned long long) (avail >> 20);
+    if (was == RamLevel::Ok && level != RamLevel::Ok)
+        basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
+    if (level == RamLevel::Critical && was != RamLevel::Critical && stalls.known)
+        basalt::log::warn("basalt", "RAM critical: %llu MiB free, hard floor %llu MiB, memory stalls some "
+                          "%.0f%% full %.0f%%", mib, (unsigned long long) (kRamHardFloor >> 20), stalls.some, stalls.full);
+    if (level == RamLevel::Critical && was != RamLevel::Critical && !stalls.known && avail >= kRamHardFloor)
+        basalt::log::warn("basalt", "RAM critical: %llu MiB free, below the %llu MiB guard for %llu s", mib,
+                          (unsigned long long) (floor >> 20), (unsigned long long) (below_ms / 1000));
+    if (level == RamLevel::Low && was == RamLevel::Critical)
+        basalt::log::info("basalt", "RAM low, no longer critical: %llu MiB free", mib);
+    if (level == RamLevel::Ok && was != RamLevel::Ok) basalt::log::info("basalt", "RAM back: %llu MiB free", mib);
+    g_judged = level;
+}
+#if defined(_WIN32)
+constexpr uint64_t kReclaimLead = 1ull << 30;       // how far above the floor the guard gives the view back
+constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock hold
+std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
+const void* g_reclaim_base = nullptr;
+uint64_t g_reclaim_bytes = 0;
+
+// Gives the registered view back in chunks, releasing the lock between them so a withdrawal waits for one chunk.
+void reclaim_view_now() {
+    const void* base;
+    uint64_t bytes;
+    {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        base = g_reclaim_base;
+        bytes = g_reclaim_bytes;
+    }
+    for (uint64_t off = 0; base != nullptr && off < bytes; off += kReclaimChunk) {
+        std::lock_guard<std::mutex> lock(g_reclaim_mu);
+        if (g_reclaim_base != base) return;
+        (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));
+    }
+}
+#endif
 }  // namespace
+
+void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_reclaim_mu);
+    g_reclaim_base = bytes > 0 ? base : nullptr;
+    g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
+#else
+    (void) base, (void) bytes;   // MemAvailable already counts a view's pages
+#endif
+}
 
 void start_ram_guard(uint64_t floor_bytes) {
     g_guard_floor = floor_bytes;
     if (g_guard_on.exchange(true)) return;
     std::thread([] {
-        bool was_low = false;
+#if defined(_WIN32)
+        bool logged_reclaim = false;
+        uint64_t avail_after = 0;   // the reading right after the last give-back
+        auto last_reclaim = std::chrono::steady_clock::now();
+#endif
         for (;;) {
-            const uint64_t avail = available_memory(), floor = g_guard_floor.load();
-            const bool low = ram_below_floor(avail, floor);
-            g_guard_avail = avail;
-            g_guard_low = low;
-            if (low && !was_low) {
-                std::fprintf(stderr, "basalt warning: RAM low: %llu MiB free < %llu MiB guard\n",
-                             (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
-                std::fflush(stderr);
+            if (g_guard_paused.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
             }
-            was_low = low;
+            uint64_t avail = available_memory();
+#if defined(_WIN32)
+            const uint64_t floor = g_guard_floor.load();
+            // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
+            const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - last_reclaim).count();
+            if (reclaim_due(avail, floor, kReclaimLead, avail_after, (uint64_t) since)) {
+                bool have;
+                {
+                    std::lock_guard<std::mutex> lock(g_reclaim_mu);
+                    have = g_reclaim_base != nullptr;
+                }
+                if (have) {
+                    if (!logged_reclaim) {
+                        basalt::log::info("basalt", "RAM guard: mapped experts view given back at %llu MiB free",
+                                     (unsigned long long) (avail >> 20));
+                        logged_reclaim = true;
+                    }
+                    reclaim_view_now();
+                    avail = available_memory();
+                    avail_after = avail;
+                    last_reclaim = std::chrono::steady_clock::now();
+                }
+            }
+#endif
+            guard_judge(avail);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }).detach();   // runs for the life of the process
 }
 
-bool ram_guard_low(uint64_t* avail, uint64_t* floor) {
-    if (avail) *avail = g_guard_avail.load();
+RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls) {
+    if (avail || stalls) {
+        std::lock_guard<std::mutex> lock(g_guard_mu);
+        if (avail) *avail = g_guard_avail;
+        if (stalls) *stalls = g_guard_stalls;
+    }
     if (floor) *floor = g_guard_floor.load();
-    return g_guard_low.load(std::memory_order_relaxed);
+    return g_guard_level.load(std::memory_order_relaxed);
+}
+
+uint64_t ram_guard_drops() { return g_guard_drops.load(); }
+
+void ram_guard_pause(bool paused) {
+    if (paused) {
+        g_guard_paused = true;
+        return;
+    }
+    if (g_guard_paused.load()) {
+        std::lock_guard<std::mutex> judge(g_judge_mu);
+        g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
+    }
+    if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
 }
 
 #if defined(_WIN32)
@@ -343,9 +539,17 @@ void free_aligned(void* p) {
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes) {
     if (base == nullptr || bytes == 0) return true;
 #if defined(_WIN32)
-    // A view of a file mapping has no per-range release. Its pages are clean, so the manager takes them back on
-    // pressure by itself, and nothing here claims they were freed.
-    (void) view_bytes; (void) off;
+    // Unlocking a range that is not locked takes its pages out of this process's working set, which is the only
+    // per-range release a view has: a clean page then waits on the standby list, counted as available, and is read
+    // back from the file if touched again. The call reports ERROR_NOT_LOCKED for pages that were never locked even
+    // though they were released, so its result carries nothing and a range the OS declines is simply left alone.
+    if (off > view_bytes || bytes > view_bytes - off) return false;
+    const uintptr_t pg = page_bytes();
+    const uintptr_t first = ((uintptr_t) base + (uintptr_t) off) & ~(pg - 1);
+    const uintptr_t last = ((uintptr_t) base + (uintptr_t) (off + bytes) + pg - 1) & ~(pg - 1);
+    constexpr uintptr_t kStep = (uintptr_t) 1 << 30;
+    for (uintptr_t a = first; a < last; a += kStep)
+        (void) VirtualUnlock((LPVOID) a, (SIZE_T) std::min<uintptr_t>(kStep, last - a));
     return true;
 #else
     // Only whole pages can be given back: a page the range shares with a neighbour still holds bytes the caller may
