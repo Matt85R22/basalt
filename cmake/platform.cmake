@@ -28,6 +28,7 @@ endif()
 # standalone test programs can all link it.
 add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/memory_advise.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory_available.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp)
@@ -36,7 +37,7 @@ target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
 if(WIN32)
-  target_link_libraries(platform PUBLIC advapi32)   # the processor name in the registry
+  target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
 endif()
 
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
@@ -44,3 +45,10 @@ endif()
 add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
 target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)
+
+# The executables a release ships go to <source>/bin for every generator. A plain RUNTIME_OUTPUT_DIRECTORY gets a
+# per-configuration subdirectory (bin/Release) from the multi-config generators (Visual Studio, Ninja Multi-Config),
+# and the engine finds data/ and its sibling programs relative to bin/; the generator expression stops that.
+function(basalt_ship_to_bin target)
+  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_CMAKE_ROOT}/bin>")
+endfunction()

@@ -31,6 +31,9 @@ std::wstring to_wide(const std::string& utf8);
 /// accept is made absolute and given the `\\?\` prefix, so it opens whether or not the system's long-path policy is
 /// on (the manifest's `longPathAware` only takes effect where it is). Shorter paths convert as `to_wide` does.
 std::wstring to_wide_path(const std::string& utf8);
+
+/// UTF-16 back to UTF-8, for a name the OS hands out. Empty when the name cannot be read or is not representable.
+std::string to_utf8(const wchar_t* w);
 #endif
 
 /// Opens `path` as `mode` spells it ("rb", "wb", "ab"). nullptr on failure. `mode` is passed through as given: text
@@ -44,9 +47,9 @@ int open_fd_utf8(const std::string& path);
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
 
-/// The absolute form of `path`, in UTF-8. False when the OS will not answer. The two answers differ as the two
-/// calls they wrap do: Linux resolves against the directory tree and so refuses a path that does not exist,
-/// Windows spells the path out without looking at the tree, and both refuse one too long for their buffer.
+/// The absolute form of `path`, in UTF-8, spelled out against the working directory with no symbolic link followed:
+/// a relative path keeps its own directory when a link in it leads elsewhere. False for an empty path, a working
+/// directory the OS will not name, or a path too long for the OS's buffer.
 bool absolute_path(const std::string& path, std::string& out);
 
 /// Makes `path` the process's working directory. 0 on success, -1 on failure with errno set.
@@ -76,7 +79,7 @@ std::string temp_dir();
 /// duration of it: a handle opened without overlapped I/O serializes the reads issued through it, so threads sharing
 /// one descriptor would take turns, and a handle the call kept would keep the file open after its descriptor was
 /// closed. When the file cannot be reopened the shared descriptor is used, which still reads correctly, only in
-/// turn.
+/// turn. Unbuffered descriptors instead share an overlapped handle, with an event and absolute offset per read.
 /// A descriptor this process has already closed is not a value to hand here: finding a descriptor's handle is what
 /// Windows does first, and the CRT stops the process for a number it knows is closed. `fd` < 0 says -1 instead.
 /// `dst` has to hold everything `n` asks for: on Windows that is up to the 1 GiB the cap gives, so a caller asking
